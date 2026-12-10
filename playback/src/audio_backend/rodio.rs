@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::process::exit;
 use std::thread;
 use std::time::Duration;
@@ -74,6 +75,8 @@ impl From<cpal::SupportedStreamConfigsError> for RodioError {
 pub struct RodioSink {
     rodio_sink: rodio::Sink,
     _stream: rodio::OutputStream,
+    /// The sample count of each packet still in the sink, oldest first.
+    queued: VecDeque<usize>,
 }
 
 fn list_formats(device: &cpal::Device) {
@@ -225,6 +228,7 @@ pub fn open(host: cpal::Host, device: Option<String>, format: AudioFormat) -> Ro
     RodioSink {
         rodio_sink: sink,
         _stream: stream,
+        queued: VecDeque::new(),
     }
 }
 
@@ -251,11 +255,18 @@ impl Sink for RodioSink {
             samples_f32,
         );
         self.rodio_sink.append(source);
+        self.queued.push_back(samples_f32.len());
 
-        // Chunk sizes seem to be about 256 to 3000 ish items long.
-        // Assuming they're on average 1628 then a half second buffer is:
-        // 44100 elements --> about 27 chunks
-        while self.rodio_sink.len() > 26 {
+        // Keep half a second of audio in the sink, counted in samples. Packets are about
+        // 256 to 3000 samples long, so a count of packets holds too little audio when they
+        // are short, and an output that takes a large buffer at once then runs dry.
+        const HALF_SECOND: usize = SAMPLE_RATE as usize * NUM_CHANNELS as usize / 2;
+        loop {
+            let played = self.queued.len().saturating_sub(self.rodio_sink.len());
+            self.queued.drain(..played);
+            if self.queued.iter().sum::<usize>() <= HALF_SECOND {
+                break;
+            }
             // sleep and wait for rodio to drain a bit
             thread::sleep(Duration::from_millis(10));
         }
