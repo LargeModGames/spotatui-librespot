@@ -133,6 +133,9 @@ impl Login5Manager {
     /// This request will only work when:
     /// - client_id => android or ios | can be easily adjusted in [SessionConfig::default_for_os]
     /// - user-agent => android or ios | has to be adjusted in [HttpClient::new](crate::http_client::HttpClient::new)
+    ///
+    /// In this fork [OS] is a desktop identity on Android and iOS too, so there this
+    /// returns [Login5Error::OnlyForMobile] like on a desktop.
     pub async fn login(
         &self,
         id: impl Into<String>,
