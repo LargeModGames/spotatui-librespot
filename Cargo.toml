@@ -30,7 +30,7 @@ include = [
 ]
 
 [workspace.package]
-rust-version = "1.85"
+rust-version = "1.95"
 authors = ["Librespot Org"]
 license = "MIT"
 repository = "https://github.com/LargeModGames/spotatui-librespot"
@@ -172,7 +172,7 @@ futures-util = { version = "0.3", default-features = false }
 getopts = "0.2"
 log = "0.4"
 sha1 = "0.10"
-sysinfo = { version = "0.36", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 thiserror = "2"
 tokio = { version = "1", features = [
     "rt",
@@ -213,6 +213,10 @@ assets = [
 
 [workspace.lints]
 clippy.redundant_closure_for_method_calls = "warn"
+# Rust 1.95 as the minimum turns these two on in 39 places of upstream code.
+# Allowed, so the fork does not rewrite them and conflict with upstream merges.
+clippy.collapsible_if = "allow"
+clippy.manual_is_multiple_of = "allow"
 
 [lints]
 workspace = true

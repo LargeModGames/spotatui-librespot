@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [core] Made `SpotifyId::to_base62`, `SpotifyId::to_base16`, `FileId::to_base16`, `SpotifyUri::to_id`, `SpotifyUri::to_uri` infallible (breaking)
 - [core] A non-Premium account no longer exits the process: the session shuts down and the product info dispatch fails with the new `SessionError::NotPremium` (breaking). Fork-only.
+- [core] Update `sysinfo` to 0.40 and raise the minimum Rust version to 1.95 (breaking). `sysinfo` 0.36 does not compile for iOS with `libc` 0.2.190 and newer. Fork-only.
 
 ### Fixed
 
