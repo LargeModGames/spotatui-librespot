@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::process::exit;
 use std::thread;
 use std::time::Duration;
@@ -74,6 +75,8 @@ impl From<cpal::SupportedStreamConfigsError> for RodioError {
 pub struct RodioSink {
     rodio_sink: rodio::Sink,
     _stream: rodio::OutputStream,
+    /// The sample count of each packet still in the sink, oldest first.
+    queued: VecDeque<usize>,
 }
 
 fn list_formats(device: &cpal::Device) {
@@ -225,6 +228,7 @@ pub fn open(host: cpal::Host, device: Option<String>, format: AudioFormat) -> Ro
     RodioSink {
         rodio_sink: sink,
         _stream: stream,
+        queued: VecDeque::new(),
     }
 }
 
@@ -251,11 +255,14 @@ impl Sink for RodioSink {
             samples_f32,
         );
         self.rodio_sink.append(source);
+        self.queued.push_back(samples_f32.len());
 
-        // Chunk sizes seem to be about 256 to 3000 ish items long.
-        // Assuming they're on average 1628 then a half second buffer is:
-        // 44100 elements --> about 27 chunks
-        while self.rodio_sink.len() > 26 {
+        loop {
+            let played = self.queued.len().saturating_sub(self.rodio_sink.len());
+            self.queued.drain(..played);
+            if !is_full(&self.queued) {
+                break;
+            }
             // sleep and wait for rodio to drain a bit
             thread::sleep(Duration::from_millis(10));
         }
@@ -263,7 +270,38 @@ impl Sink for RodioSink {
     }
 }
 
+/// Whether the sink holds more than half a second of audio ahead of its newest packet,
+/// counted in samples. Packets are about 256 to 3000 samples long, so a count of packets
+/// holds too little audio when they are short, and an output that takes a large buffer at
+/// once then runs dry. The newest packet does not count: one that is over the budget alone
+/// would wait for its own end, and the sink would be empty before the next one arrives.
+fn is_full(queued: &VecDeque<usize>) -> bool {
+    const HALF_SECOND: usize = SAMPLE_RATE as usize * NUM_CHANNELS as usize / 2;
+    queued.iter().rev().skip(1).sum::<usize>() > HALF_SECOND
+}
+
 impl RodioSink {
     #[allow(dead_code)]
     pub const NAME: &'static str = "rodio";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_packets_fill_the_sink_by_samples_not_by_count() {
+        let mut queued: VecDeque<usize> = std::iter::repeat_n(256, 27).collect();
+        assert!(!is_full(&queued));
+        queued.extend(std::iter::repeat_n(256, 147));
+        assert!(is_full(&queued));
+    }
+
+    #[test]
+    fn a_packet_over_the_budget_does_not_wait_for_its_own_end() {
+        let mut queued = VecDeque::from([65536]);
+        assert!(!is_full(&queued));
+        queued.push_back(65536);
+        assert!(is_full(&queued));
+    }
 }
