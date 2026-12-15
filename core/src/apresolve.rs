@@ -123,6 +123,16 @@ impl ApResolver {
         self.lock(|inner| inner.data.is_any_empty())
     }
 
+    pub(crate) fn has_alternate_ap(&self, current: &SocketAddress) -> bool {
+        self.lock(|inner| {
+            inner
+                .data
+                .accesspoint
+                .iter()
+                .any(|ap| ap != current && (current.1 != 443 || ap.1 == 443))
+        })
+    }
+
     pub async fn resolve(&self, endpoint: &str) -> Result<SocketAddress, Error> {
         if self.is_any_empty() {
             self.apresolve().await;
@@ -186,6 +196,43 @@ mod tests {
         });
         resolver.lock(|inner| inner.data = data);
         session
+    }
+
+    #[tokio::test]
+    async fn a_cached_login_moves_past_a_stalled_first_access_point() {
+        use crate::{authentication::Credentials, protocol::authentication::AuthenticationType};
+        use tokio::{
+            net::TcpListener,
+            time::{Duration, timeout},
+        };
+
+        let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = session_with_accesspoints(&[
+            &slow.local_addr().unwrap().to_string(),
+            &other.local_addr().unwrap().to_string(),
+        ]);
+        let credentials = Credentials {
+            auth_type: AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS,
+            ..Default::default()
+        };
+        let connect = session.connect(credentials, false);
+        tokio::select! {
+            _ = connect => panic!("neither server answered"),
+            result = timeout(Duration::from_secs(3), async {
+                let _first = slow.accept().await.unwrap();
+                other.accept().await.unwrap()
+            }) => { result.expect("still waiting on the first server"); }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_or_other_port_does_not_shorten_a_443_attempt() {
+        let session = session_with_accesspoints(&["a:443", "a:443", "b:4070"]);
+        let ap = session.apresolver().resolve("accesspoint").await.unwrap();
+        assert!(!session.apresolver().has_alternate_ap(&ap));
+        let session = session_with_accesspoints(&["a:443", "b:443"]);
+        assert!(session.apresolver().has_alternate_ap(&ap));
     }
 
     #[tokio::test(flavor = "current_thread")]
