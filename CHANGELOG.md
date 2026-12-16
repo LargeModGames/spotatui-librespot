@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [connect] Request the device token and sign in to the Spotify access point in parallel during startup and reconnects. Fork-only.
 - [core] With a cached login, try another Spotify access point after 1.5 seconds if the first one stalls and a suitable alternative is available. Fork-only.
 - [playback] Request the audio key while opening the audio file so playback can start sooner. Fork-only.
 - [core] Made `SpotifyId::to_base62`, `SpotifyId::to_base16`, `FileId::to_base16`, `SpotifyUri::to_id`, `SpotifyUri::to_uri` infallible (breaking)
