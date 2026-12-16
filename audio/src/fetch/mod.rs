@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{StreamExt, TryFutureExt, future::IntoStream};
+use futures_util::{StreamExt, future::IntoStream};
 use hyper::{Response, StatusCode, body::Incoming, header::CONTENT_RANGE};
 use hyper_util::client::legacy::ResponseFuture;
 
@@ -20,7 +20,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use librespot_core::{Error, FileId, Session, cdn_url::CdnUrl};
+use librespot_core::{Error, FileId, Session, cache::Cache, cdn_url::CdnUrl};
 
 use self::receive::audio_file_fetch;
 
@@ -376,6 +376,21 @@ impl AudioFileShared {
     }
 }
 
+// Copying a whole download, persisting it and pruning the cache can all block.
+// Keep the existing atomic save even when the download and cache are on different volumes.
+async fn cache_download(
+    cache: Arc<Cache>,
+    file_id: FileId,
+    file: NamedTempFile,
+) -> AudioFileResult {
+    tokio::task::spawn_blocking(move || {
+        let mut reader = io::BufReader::with_capacity(128 * 1024, file);
+        cache.save_file(file_id, &mut reader).map(|_| ())
+    })
+    .await
+    .map_err(Error::internal)?
+}
+
 impl AudioFile {
     pub async fn open(
         session: &Session,
@@ -394,20 +409,21 @@ impl AudioFile {
         let streaming =
             AudioFileStreaming::open(session.clone(), file_id, complete_tx, bytes_per_second);
 
-        let session_ = session.clone();
-        session.spawn(complete_rx.map_ok(move |mut file| {
+        let cache = session.cache().cloned();
+        session.spawn(async move {
+            let Ok(file) = complete_rx.await else { return };
             debug!("Downloading file {file_id} complete");
 
-            if let Some(cache) = session_.cache() {
-                if let Some(cache_id) = cache.file_path(file_id) {
-                    if let Err(e) = cache.save_file(file_id, &mut file) {
-                        error!("Error caching file {file_id} to {cache_id:?}: {e}");
-                    } else {
-                        debug!("File {file_id} cached to {cache_id:?}");
-                    }
+            if let Some(cache) = cache
+                && let Some(path) = cache.file_path(file_id)
+            {
+                if let Err(e) = cache_download(cache, file_id, file).await {
+                    error!("Error caching file {file_id} to {path:?}: {e}");
+                } else {
+                    debug!("File {file_id} cached to {path:?}");
                 }
             }
-        }));
+        });
 
         Ok(AudioFile::Streaming(streaming.await?))
     }
@@ -683,5 +699,35 @@ impl Seek for AudioFile {
             AudioFile::Cached(ref mut file) => file.seek(pos),
             AudioFile::Streaming(ref mut file) => file.seek(pos),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn a_finished_download_reopens_from_cache_including_its_partial_last_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache =
+            Cache::new(None, None, Some(dir.path().join("audio")), Some(512 * 1024)).unwrap();
+        let session = Session::new(Default::default(), Some(cache));
+        let id = FileId([42; 20]);
+        let bytes: Vec<_> = (0..256 * 1024 + 17).map(|i| i as u8).collect();
+        let mut file = NamedTempFile::new_in(&dir).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.rewind().unwrap();
+        cache_download(session.cache().unwrap().clone(), id, file)
+            .await
+            .unwrap();
+
+        assert!(session.cache().unwrap().file(id).is_some());
+        let mut cached = AudioFile::open(&session, id, 40_000).await.unwrap();
+        assert!(cached.is_cached());
+        let mut read = Vec::new();
+        cached.read_to_end(&mut read).unwrap();
+        assert_eq!(read.len(), bytes.len());
+        assert!(read == bytes);
     }
 }
