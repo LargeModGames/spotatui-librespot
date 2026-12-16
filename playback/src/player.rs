@@ -2483,17 +2483,18 @@ impl PlayerInternal {
         let load_handles_clone = self.load_handles.clone();
         let handle = tokio::runtime::Handle::current();
 
+        // Register before the thread can remove itself, even on immediate cancellation.
+        let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
         let load_handle = thread::spawn(move || {
-            let data = handle.block_on(loader.load_track(spotify_uri, position_ms));
-            if let Some(data) = data {
-                let _ = result_tx.send(data);
-            }
+            handle.block_on(deliver_load(
+                result_tx,
+                loader.load_track(spotify_uri, position_ms),
+            ));
 
             let mut load_handles = load_handles_clone.lock().expect(LOAD_HANDLES_POISON_MSG);
             load_handles.remove(&thread::current().id());
         });
 
-        let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
         load_handles.insert(load_handle.thread().id(), load_handle);
 
         result_rx.map_err(|_| ())
@@ -2522,10 +2523,87 @@ impl PlayerInternal {
     }
 }
 
+// Dropping a superseded loader closes the receiver. Stop at the next
+// asynchronous boundary, including before the first request if already stale.
+async fn deliver_load<T>(mut tx: oneshot::Sender<T>, load: impl Future<Output = Option<T>>) {
+    tokio::select! {
+        biased;
+        _ = tx.closed() => {}
+        data = load => {
+            if let Some(data) = data {
+                let _ = tx.send(data);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_obsolete_load_never_starts() {
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(rx);
+        deliver_load(tx, async { panic!("started a cancelled load") }).await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_load_stops_waiting_for_the_network() {
+        let (tx, rx) = oneshot::channel::<()>();
+        let task = deliver_load(tx, async {
+            drop(rx);
+            std::future::pending().await
+        });
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wanted_load_reaches_the_player() {
+        let (tx, rx) = oneshot::channel();
+        deliver_load(tx, async { Some(42) }).await;
+        assert_eq!(rx.await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    #[ignore = "offline performance benchmark"]
+    async fn perf_superseded_load() {
+        let mut times = Vec::new();
+        let mut completed = 0;
+        for _ in 0..31 {
+            let (tx, rx) = oneshot::channel();
+            let (ready, started) = oneshot::channel();
+            let task = tokio::spawn(deliver_load(tx, async move {
+                ready.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Some(())
+            }));
+            started.await.unwrap();
+            let now = Instant::now();
+            drop(rx);
+            task.await.unwrap();
+            times.push(now.elapsed().as_nanos());
+            if now.elapsed() >= Duration::from_millis(50) {
+                completed += 1;
+            }
+        }
+        println!("cancel ns={times:?}, >=50ms={completed}");
+        times.sort_unstable();
+        println!("median={} p95={} ns", times[15], times[29]);
+    }
+}
+
 impl Drop for PlayerInternal {
     fn drop(&mut self) {
         debug!("drop PlayerInternal[{}]", self.player_id);
 
+        // Close both receivers before joining their workers.
+        self.preload = PlayerPreload::None;
+        if matches!(self.state, PlayerState::Loading { .. }) {
+            self.state = PlayerState::Stopped;
+        }
         let handles: Vec<thread::JoinHandle<()>> = {
             // waiting for the thread while holding the mutex would result in a deadlock
             let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
