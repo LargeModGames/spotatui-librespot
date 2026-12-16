@@ -248,14 +248,15 @@ impl Sink for RodioSink {
         let samples = packet
             .samples()
             .map_err(|e| RodioError::Samples(e.to_string()))?;
-        let samples_f32: &[f32] = &converter.f64_to_f32(samples);
+        let samples_f32 = converter.f64_to_f32(samples);
+        let sample_count = samples_f32.len();
         let source = rodio::buffer::SamplesBuffer::new(
             NUM_CHANNELS as cpal::ChannelCount,
             SAMPLE_RATE,
             samples_f32,
         );
         self.rodio_sink.append(source);
-        self.queued.push_back(samples_f32.len());
+        self.queued.push_back(sample_count);
 
         loop {
             let played = self.queued.len().saturating_sub(self.rodio_sink.len());
