@@ -24,12 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [core] With a cached login, try another Spotify access point after 1.5 seconds if the first one stalls and a suitable alternative is available. Fork-only.
+- [playback] Request the audio key while opening the audio file so playback can start sooner. Fork-only.
 - [core] Made `SpotifyId::to_base62`, `SpotifyId::to_base16`, `FileId::to_base16`, `SpotifyUri::to_id`, `SpotifyUri::to_uri` infallible (breaking)
 - [core] A non-Premium account no longer exits the process: the session shuts down and the product info dispatch fails with the new `SessionError::NotPremium` (breaking). Fork-only.
 - [core] Update `sysinfo` to 0.40 and raise the minimum Rust version to 1.95 (breaking). `sysinfo` 0.36 does not compile for iOS with `libc` 0.2.190 and newer. Fork-only.
 
 ### Fixed
 
+- [connect] Answer Spotify Connect commands while a transfer is in progress so moving playback to this device no longer waits for the transfer to time out. Fork-only.
 - [core] The HTTP client's TLS connector now secures the proxy tunnel, so `hyper-proxy2` needs no TLS feature. This removes rustls 0.22 and rustls-webpki 0.102 (GHSA-82j2-j2ch-gfr8, GHSA-pwjx-qhcg-rvj4, GHSA-xgp8-3hg3-c2mh, GHSA-965h-392x-2mh5) from the rustls builds. An `https://` proxy URL no longer works for HTTP requests; the access point and dealer connections never supported one. Fork-only.
 - [core] On Android, `config::OS` is `"linux"`, so a login with the desktop client id works there. Under the Android identity, login5 refused those credentials and Spirc could not start. Fork-only.
 - [core] On iOS, `config::OS` is `"macos"`, so a login with the desktop client id works there. Fork-only.
