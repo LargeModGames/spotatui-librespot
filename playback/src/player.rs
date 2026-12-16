@@ -754,6 +754,35 @@ enum PlayerPreload {
 
 type Decoder = Box<dyn AudioDecoder + Send>;
 
+// Subfile already rewound past the normalization header before probing.
+// A fresh Symphonia Vorbis reader has the first packet queued. Seeking to
+// zero here bisects the entire remote file just to get that packet again.
+fn initial_position(
+    decoder: &mut dyn AudioDecoder,
+    position_ms: u32,
+    vorbis: bool,
+    passthrough: bool,
+) -> crate::decoder::DecoderResult<u32> {
+    if position_ms == 0 && vorbis && !passthrough {
+        Ok(0)
+    } else {
+        decoder.seek(position_ms)
+    }
+}
+
+// A seek may probe many separated pages. Only resume sequential read-ahead
+// at the destination, including when a failed seek leaves the decoder live.
+fn seek_loaded(
+    decoder: &mut Decoder,
+    controller: &StreamLoaderController,
+    position_ms: u32,
+) -> crate::decoder::DecoderResult<u32> {
+    controller.set_random_access_mode();
+    let result = decoder.seek(position_ms);
+    controller.set_stream_mode();
+    result
+}
+
 enum PlayerState {
     Stopped,
     Loading {
@@ -824,18 +853,22 @@ impl PlayerState {
         matches!(self, Loading { .. })
     }
 
-    fn decoder(&mut self) -> Option<&mut Decoder> {
+    fn seek(&mut self, position_ms: u32) -> Option<crate::decoder::DecoderResult<u32>> {
         use self::PlayerState::*;
         match *self {
             Stopped | EndOfTrack { .. } | Loading { .. } => None,
             Paused {
-                ref mut decoder, ..
+                ref mut decoder,
+                ref stream_loader_controller,
+                ..
             }
             | Playing {
-                ref mut decoder, ..
-            } => Some(decoder),
+                ref mut decoder,
+                ref stream_loader_controller,
+                ..
+            } => Some(seek_loaded(decoder, stream_loader_controller, position_ms)),
             Invalid => {
-                error!("PlayerState::decoder in invalid state");
+                error!("PlayerState::seek in invalid state");
                 exit(1);
             }
         }
@@ -1249,11 +1282,12 @@ impl PlayerTrackLoader {
                 position_ms
             };
 
-            // Ensure the starting position. Even when we want to play from the beginning,
-            // the cursor may have been moved by parsing normalisation data. This may not
-            // matter for playback (but won't hurt either), but may be useful for the
-            // passthrough decoder.
-            let stream_position_ms = match decoder.seek(position_ms) {
+            let stream_position_ms = match initial_position(
+                decoder.as_mut(),
+                position_ms,
+                is_ogg_vorbis,
+                self.config.passthrough,
+            ) {
                 Ok(new_position_ms) => new_position_ms,
                 Err(e) => {
                     error!(
@@ -2050,7 +2084,11 @@ impl PlayerInternal {
 
                 if position_ms != loaded_track.stream_position_ms {
                     // This may be blocking.
-                    loaded_track.stream_position_ms = loaded_track.decoder.seek(position_ms)?;
+                    loaded_track.stream_position_ms = seek_loaded(
+                        &mut loaded_track.decoder,
+                        &loaded_track.stream_loader_controller,
+                        position_ms,
+                    )?;
                 }
                 self.preload = PlayerPreload::None;
                 self.start_playback(track_id, play_request_id, loaded_track, play);
@@ -2069,12 +2107,14 @@ impl PlayerInternal {
             track_id: ref current_track_id,
             ref mut stream_position_ms,
             ref mut decoder,
+            ref stream_loader_controller,
             ..
         }
         | PlayerState::Paused {
             track_id: ref current_track_id,
             ref mut stream_position_ms,
             ref mut decoder,
+            ref stream_loader_controller,
             ..
         } = self.state
         {
@@ -2082,7 +2122,8 @@ impl PlayerInternal {
                 // we can use the current decoder. Ensure it's at the correct position.
                 if position_ms != *stream_position_ms {
                     // This may be blocking.
-                    *stream_position_ms = decoder.seek(position_ms)?;
+                    *stream_position_ms =
+                        seek_loaded(decoder, stream_loader_controller, position_ms)?;
                 }
 
                 // Move the info from the current state into a PlayerLoadedTrackData so we can use
@@ -2158,7 +2199,11 @@ impl PlayerInternal {
                 {
                     if position_ms != loaded_track.stream_position_ms {
                         // This may be blocking
-                        loaded_track.stream_position_ms = loaded_track.decoder.seek(position_ms)?;
+                        loaded_track.stream_position_ms = seek_loaded(
+                            &mut loaded_track.decoder,
+                            &loaded_track.stream_loader_controller,
+                            position_ms,
+                        )?;
                     }
                     self.start_playback(track_id, play_request_id, *loaded_track, play);
                     return Ok(());
@@ -2286,8 +2331,8 @@ impl PlayerInternal {
             );
         }
 
-        if let Some(decoder) = self.state.decoder() {
-            match decoder.seek(position_ms) {
+        if let Some(result) = self.state.seek(position_ms) {
+            match result {
                 Ok(new_position_ms) => {
                     if let PlayerState::Playing {
                         ref mut stream_position_ms,
@@ -2540,6 +2585,33 @@ async fn deliver_load<T>(mut tx: oneshot::Sender<T>, load: impl Future<Output = 
 #[cfg(test)]
 mod load_tests {
     use super::*;
+
+    #[test]
+    fn only_a_fresh_vorbis_start_skips_the_initial_seek() {
+        struct CountSeeks(usize);
+        impl AudioDecoder for CountSeeks {
+            fn seek(&mut self, ms: u32) -> crate::decoder::DecoderResult<u32> {
+                self.0 += 1;
+                Ok(ms)
+            }
+            fn next_packet(
+                &mut self,
+            ) -> crate::decoder::DecoderResult<Option<(AudioPacketPosition, AudioPacket)>>
+            {
+                unreachable!()
+            }
+        }
+        let mut decoder = CountSeeks(0);
+        assert_eq!(initial_position(&mut decoder, 0, true, false).unwrap(), 0);
+        assert_eq!(decoder.0, 0);
+        assert_eq!(
+            initial_position(&mut decoder, 1200, true, false).unwrap(),
+            1200
+        );
+        initial_position(&mut decoder, 0, false, false).unwrap();
+        initial_position(&mut decoder, 0, true, true).unwrap();
+        assert_eq!(decoder.0, 3);
+    }
 
     #[tokio::test]
     async fn an_obsolete_load_never_starts() {
