@@ -1,6 +1,6 @@
 use crate::config::OS;
 use crate::spclient::CLIENT_TOKEN;
-use crate::token::Token;
+use crate::token::{Token, TokenCache};
 use crate::{Error, SessionConfig, util};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, header::ACCEPT};
@@ -25,7 +25,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 component! {
     Login5Manager : Login5ManagerInner {
-        auth_token: Option<Token> = None,
+        auth_token: TokenCache = TokenCache::default(),
     }
 }
 
@@ -167,44 +167,28 @@ impl Login5Manager {
     /// stored credentials generated with the keymaster client-id will not work, for example, with
     /// the android client-id.
     pub async fn auth_token(&self) -> Result<Token, Error> {
-        let auth_data = self.session().auth_data();
-        if auth_data.is_empty() {
+        let session = self.session();
+        if !session.has_auth_data() {
             return Err(Login5Error::NoStoredCredentials.into());
         }
 
-        let auth_token = self.lock(|inner| {
-            if let Some(token) = &inner.auth_token {
-                if token.is_expired() {
-                    inner.auth_token = None;
-                }
-            }
-            inner.auth_token.clone()
-        });
+        let cache = self.lock(|inner| inner.auth_token.current());
+        cache
+            .get(|| async {
+                let method = Login_method::StoredCredential(StoredCredential {
+                    username: session.username(),
+                    data: session.auth_data(),
+                    ..Default::default()
+                });
 
-        if let Some(auth_token) = auth_token {
-            return Ok(auth_token);
-        }
-
-        let method = Login_method::StoredCredential(StoredCredential {
-            username: self.session().username().to_string(),
-            data: auth_data,
-            ..Default::default()
-        });
-
-        let token_response = self.login5_request(method).await?;
-        let auth_token = Self::token_from_login(
-            token_response.access_token,
-            token_response.access_token_expires_in,
-        );
-
-        let token = self.lock(|inner| {
-            inner.auth_token = Some(auth_token.clone());
-            inner.auth_token.clone()
-        });
-
-        trace!("Got auth token: {auth_token:?}");
-
-        token.ok_or(Login5Error::NoStoredCredentials.into())
+                let response = self.login5_request(method).await?;
+                Ok(Self::token_from_login(
+                    response.access_token,
+                    response.access_token_expires_in,
+                ))
+            })
+            .await
+            .cloned()
     }
 
     fn handle_challenges(

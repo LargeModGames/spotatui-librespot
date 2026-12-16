@@ -199,6 +199,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spclient_reuses_its_endpoint_until_flushed() {
+        let session = session_with_accesspoints(&["first.test:443"]);
+        let client = session.spclient();
+        let first = client.get_accesspoint().await.unwrap();
+        assert_eq!(first, client.get_accesspoint().await.unwrap());
+        client.flush_accesspoint().await;
+        assert_ne!(first, client.get_accesspoint().await.unwrap());
+    }
+
+    #[tokio::test]
     async fn a_cached_login_moves_past_a_stalled_first_access_point() {
         use crate::{authentication::Credentials, protocol::authentication::AuthenticationType};
         use tokio::{

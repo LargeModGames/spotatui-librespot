@@ -1,5 +1,6 @@
 use std::{
     fmt::Write,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -27,7 +28,7 @@ use crate::{
         extension_kind::ExtensionKind,
         playlist4_external::{ListChanges, SelectedListContent},
     },
-    token::Token,
+    token::{Token, TokenCache},
     util,
     version::spotify_semantic_version,
 };
@@ -45,12 +46,13 @@ use rand::RngCore;
 use serde::Serialize;
 use sysinfo::System;
 use thiserror::Error;
+use tokio::sync::OnceCell;
 
 component! {
     SpClient : SpClientInner {
-        accesspoint: Option<SocketAddress> = None,
+        accesspoint: Arc<OnceCell<SocketAddress>> = Arc::default(),
         strategy: RequestStrategy = RequestStrategy::default(),
-        client_token: Option<Token> = None,
+        client_token: TokenCache = TokenCache::default(),
     }
 }
 
@@ -139,25 +141,22 @@ impl SpClient {
     }
 
     pub async fn flush_accesspoint(&self) {
-        self.lock(|inner| inner.accesspoint = None)
+        self.lock(|inner| inner.accesspoint = Arc::default())
     }
 
     pub async fn get_accesspoint(&self) -> Result<SocketAddress, Error> {
-        // Memoize the current access point.
-        let ap = self.lock(|inner| inner.accesspoint.clone());
-        let tuple = match ap {
-            Some(tuple) => tuple,
-            None => {
-                let tuple = self.session().apresolver().resolve("spclient").await?;
-                self.lock(|inner| inner.accesspoint = Some(tuple.clone()));
-                info!(
-                    "Resolved \"{}:{}\" as spclient access point",
-                    tuple.0, tuple.1
-                );
-                tuple
-            }
-        };
-        Ok(tuple)
+        // A flush replaces this cell, so a late resolution cannot undo it.
+        let ap = self.lock(|inner| Arc::clone(&inner.accesspoint));
+        ap.get_or_try_init(|| async {
+            let tuple = self.session().apresolver().resolve("spclient").await?;
+            info!(
+                "Resolved \"{}:{}\" as spclient access point",
+                tuple.0, tuple.1
+            );
+            Ok(tuple)
+        })
+        .await
+        .cloned()
     }
 
     pub async fn base_url(&self) -> Result<String, Error> {
@@ -178,19 +177,15 @@ impl SpClient {
     }
 
     pub async fn client_token(&self) -> Result<String, Error> {
-        let client_token = self.lock(|inner| {
-            if let Some(token) = &inner.client_token {
-                if token.is_expired() {
-                    inner.client_token = None;
-                }
-            }
-            inner.client_token.clone()
-        });
+        let cache = self.lock(|inner| inner.client_token.current());
+        Ok(cache
+            .get(|| self.fetch_client_token())
+            .await?
+            .access_token
+            .clone())
+    }
 
-        if let Some(client_token) = client_token {
-            return Ok(client_token.access_token);
-        }
-
+    async fn fetch_client_token(&self) -> Result<Token, Error> {
         debug!("Client token unavailable or expired, requesting new token.");
 
         let mut request = ClientTokenRequest::new();
@@ -369,32 +364,22 @@ impl SpClient {
         };
 
         let granted_token = token_response.granted_token();
-        let access_token = granted_token.token.to_owned();
-
-        self.lock(|inner| {
-            let client_token = Token {
-                access_token: access_token.clone(),
-                expires_in: Duration::from_secs(
-                    granted_token
-                        .refresh_after_seconds
-                        .try_into()
-                        .unwrap_or(7200),
-                ),
-                token_type: "client-token".to_string(),
-                scopes: granted_token
-                    .domains
-                    .iter()
-                    .map(|d| d.domain.clone())
-                    .collect(),
-                timestamp: SystemTime::now(),
-            };
-
-            inner.client_token = Some(client_token);
-        });
-
-        trace!("Got client token: {granted_token:?}");
-
-        Ok(access_token)
+        Ok(Token {
+            access_token: granted_token.token.to_owned(),
+            expires_in: Duration::from_secs(
+                granted_token
+                    .refresh_after_seconds
+                    .try_into()
+                    .unwrap_or(7200),
+            ),
+            token_type: "client-token".to_string(),
+            scopes: granted_token
+                .domains
+                .iter()
+                .map(|d| d.domain.clone())
+                .collect(),
+            timestamp: SystemTime::now(),
+        })
     }
 
     pub async fn request_with_protobuf<M: Message + MessageFull>(

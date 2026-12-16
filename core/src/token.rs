@@ -8,7 +8,11 @@
 //   user-library-modify, user-library-read, user-follow-modify, user-follow-read, streaming,
 //   app-remote-control
 
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+use tokio::sync::OnceCell;
 
 use serde::Deserialize;
 use thiserror::Error;
@@ -40,6 +44,48 @@ pub struct Token {
     pub token_type: String,
     pub scopes: Vec<String>,
     pub timestamp: SystemTime,
+}
+
+type TokenResult = Result<Token, (crate::error::ErrorKind, String)>;
+
+/// One refresh per session and token type. A failed attempt wakes its
+/// waiters with the same error, but a subsequent request can retry.
+#[derive(Clone, Default)]
+pub(crate) struct TokenCache(Arc<OnceCell<TokenResult>>);
+
+impl TokenCache {
+    // Called under the component lock. Await only after releasing it.
+    pub(crate) fn current(&mut self) -> Self {
+        if self
+            .0
+            .get()
+            .is_some_and(|result| !matches!(result, Ok(token) if !token.is_expired()))
+        {
+            *self = Self::default();
+        }
+        self.clone()
+    }
+
+    pub(crate) async fn get<F: Future<Output = Result<Token, Error>>>(
+        &self,
+        refresh: impl FnOnce() -> F,
+    ) -> Result<&Token, Error> {
+        let mut original = None;
+        let result = self
+            .0
+            .get_or_init(|| async {
+                refresh().await.map_err(|error| {
+                    let info = (error.kind, error.error.to_string());
+                    original = Some(error);
+                    info
+                })
+            })
+            .await;
+        // The initiator keeps the concrete source. Waiters get the same kind and detail.
+        result
+            .as_ref()
+            .map_err(|(kind, detail)| original.unwrap_or_else(|| Error::new(*kind, detail.clone())))
+    }
 }
 
 #[derive(Deserialize)]
@@ -139,5 +185,91 @@ impl Token {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::pending, time::UNIX_EPOCH};
+
+    fn token() -> Token {
+        Token {
+            access_token: "fixture".into(),
+            expires_in: Duration::from_secs(3600),
+            token_type: "Bearer".into(),
+            scopes: Vec::new(),
+            timestamp: SystemTime::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_and_later_hits_share_a_single_refresh() {
+        let mut cache = TokenCache::default();
+        let calls = Cell::new(0);
+        let fetch = || async {
+            calls.set(calls.get() + 1);
+            tokio::task::yield_now().await;
+            Ok(token())
+        };
+        let first = cache.current();
+        let second = cache.current();
+        let (a, b) = tokio::join!(first.get(fetch), second.get(fetch));
+        assert!(std::ptr::eq(a.unwrap(), b.unwrap()));
+        assert_eq!(
+            cache.current().get(fetch).await.unwrap().access_token,
+            "fixture"
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn failures_reach_all_waiters_without_caching_a_failure_for_the_next_request() {
+        let mut cache = TokenCache::default();
+        let calls = Cell::new(0);
+        let fail = || async {
+            calls.set(calls.get() + 1);
+            tokio::task::yield_now().await;
+            Err(Error::unavailable("offline"))
+        };
+        let first = cache.current();
+        let second = cache.current();
+        let (a, b) = tokio::join!(first.get(fail), second.get(fail));
+        let (a, b) = (a.unwrap_err(), b.unwrap_err());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(a.kind, b.kind);
+        assert_eq!(a.to_string(), b.to_string());
+        assert!(cache.current().get(|| async { Ok(token()) }).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_refresh_can_be_restarted_and_expired_tokens_are_replaced() {
+        let mut cache = TokenCache::default();
+        let first = cache.current();
+        let mut task = Box::pin(first.get(pending));
+        assert!(
+            task.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        drop(task);
+        let expired = first
+            .get(|| async {
+                Ok(Token {
+                    timestamp: UNIX_EPOCH,
+                    ..token()
+                })
+            })
+            .await
+            .unwrap();
+        assert!(expired.is_expired());
+        let next = cache.current();
+        assert!(
+            !next
+                .get(|| async { Ok(token()) })
+                .await
+                .unwrap()
+                .is_expired()
+        );
     }
 }

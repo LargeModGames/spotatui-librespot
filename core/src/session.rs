@@ -563,6 +563,16 @@ impl Session {
         );
     }
 
+    pub(crate) fn has_auth_data(&self) -> bool {
+        !self
+            .0
+            .data
+            .read()
+            .expect(SESSION_DATA_POISON_MSG)
+            .auth_data
+            .is_empty()
+    }
+
     pub fn auth_data(&self) -> Vec<u8> {
         self.0
             .data
