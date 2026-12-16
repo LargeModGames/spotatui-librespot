@@ -1,7 +1,7 @@
 use std::{io, time::Duration};
 
 use symphonia::core::{
-    audio::SampleBuffer,
+    audio::{AudioBuffer, AudioBufferRef, SampleBuffer, Signal},
     codecs::{Decoder, DecoderOptions},
     errors::Error,
     formats::{FormatOptions, SeekMode, SeekTo},
@@ -29,6 +29,18 @@ pub(crate) struct LocalFileMetadata {
     pub album_artists: Option<String>,
     pub number: Option<u32>,
     pub disc_number: Option<u32>,
+}
+
+// Vorbis yields planar f32. Collect stereo frames straight into the
+// packet's allocation, preserving Symphonia's f32-to-f64 conversion.
+fn stereo_samples(audio: &AudioBuffer<f32>) -> Vec<f64> {
+    audio
+        .chan(0)
+        .iter()
+        .zip(audio.chan(1))
+        .map(|(&left, &right)| [f64::from(left), f64::from(right)])
+        .collect::<Vec<_>>()
+        .into_flattened()
 }
 
 impl SymphoniaDecoder {
@@ -243,6 +255,12 @@ impl AudioDecoder for SymphoniaDecoder {
 
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
+                    if let AudioBufferRef::F32(audio) = &decoded
+                        && audio.spec().channels.count() == 2
+                    {
+                        let samples = AudioPacket::Samples(stereo_samples(audio));
+                        return Ok(Some((packet_position, samples)));
+                    }
                     let sample_buffer = match self.sample_buffer.as_mut() {
                         Some(buffer) => buffer,
                         None => {
@@ -267,5 +285,59 @@ impl AudioDecoder for SymphoniaDecoder {
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia::core::audio::{Channels, SignalSpec};
+
+    #[test]
+    fn stereo_frames_match_the_general_interleaver_bit_for_bit() {
+        let spec = SignalSpec::new(44_100, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        for frames in [0, 1, 7, 256, 1024] {
+            let mut audio = AudioBuffer::<f32>::new(1024, spec);
+            audio.render_reserved(Some(frames));
+            for channel in 0..2 {
+                for (i, sample) in audio.chan_mut(channel).iter_mut().enumerate() {
+                    let x = [-0.0, 0.0, 0.125, -1.0, 1.25, f32::MIN_POSITIVE, -0.75];
+                    *sample = x[(i + 2 * channel) % x.len()];
+                }
+            }
+            let mut reference = SampleBuffer::<f64>::new(1024, spec);
+            reference.copy_interleaved_typed(&audio);
+            let result = stereo_samples(&audio);
+            assert_eq!(result.len(), frames * 2);
+            assert!(
+                result
+                    .iter()
+                    .zip(reference.samples())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "offline performance benchmark"]
+    fn perf_stereo_packet() {
+        use std::{hint::black_box, time::Instant};
+
+        let spec = SignalSpec::new(44_100, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        let mut audio = AudioBuffer::<f32>::new(1024, spec);
+        audio.render_reserved(None);
+        audio.chan_mut(0).fill(-0.2);
+        audio.chan_mut(1).fill(0.25);
+        let mut times = Vec::new();
+        for round in 0..34 {
+            let start = Instant::now();
+            for _ in 0..2000 {
+                black_box(stereo_samples(black_box(&audio)));
+            }
+            if round >= 3 {
+                times.push(start.elapsed().as_nanos() / 2000);
+            }
+        }
+        println!("perf stereo_packet batch=2000 ns={times:?}");
     }
 }
