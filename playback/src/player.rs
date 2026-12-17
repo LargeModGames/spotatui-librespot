@@ -550,7 +550,13 @@ impl Player {
 
             // While PlayerInternal is written as a future, it still contains blocking code.
             // It must be run by using block_on() in a dedicated thread.
-            let runtime = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
+            // The player and each blocking track loader have dedicated threads.
+            // Only timers and asynchronous work need runtime workers here.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("Failed to create Tokio runtime");
             // The player has this thread to itself and may stay in poll for an
             // entire track. A single Tokio budget would stop command and
             // loader receivers making progress until playback reached EOF.
