@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [playback] Exercise pause, seek and track changes with a local FLAC fixture and a silent sink in CI. Fork-only.
+- [playback] Report the reason for an unavailable track in `PlayerEvent::Unavailable`. Callers constructing the event or matching every field must handle `reason: LoadFailure` (breaking). Fork-only.
+- [playback] Expose the stereo `PcmQueue` for Rodio sinks and add default `Sink::discard_pending` and `Sink::write_delay` methods for buffered outputs. Fork-only.
 - [playback] Include a disconnect reason in `PlayerEvent::SessionDisconnected` so consumers can distinguish external device handoffs from local commands and unexpected shutdowns (breaking). Fork-only.
 - [connect] Add method `add_to_queue` to `Spirc` to add tracks, episodes, albums and playlists to the queue
 - [connect] Add method `clear_queue` to `Spirc` to remove all manually queued tracks
@@ -24,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [core] Share concurrent token refreshes and endpoint lookups within a session. Fork-only.
+- [audio] Buffer writes to the audio cache and finish saving completed downloads off the async workers. Fork-only.
+- [playback] Cancel superseded loads, avoid a redundant initial Vorbis seek and limit speculative range reads. Rapid manual skips delay the third and subsequent cold loads by 300 ms while preserving the selection. Fork-only.
+- [playback] Reuse stereo buffers, keep one resampler across packets and let controls wake the player while output is buffered. The private player runtime uses one I/O worker. Fork-only.
+- [playback] Try native stereo output on Android before enumerating device formats. Fork-only.
 - [connect] Request the device token and sign in to the Spotify access point in parallel during startup and reconnects. Fork-only.
 - [core] With a cached login, try another Spotify access point after 1.5 seconds if the first one stalls and a suitable alternative is available. Fork-only.
 - [playback] Request the audio key while opening the audio file so playback can start sooner. Fork-only.
@@ -33,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- [connect] Exercise shuffle with both an already first track and a track that needs to move, without depending on random placement in the test. Fork-only.
+- [oauth] Use the published crate name in the login examples. Fork-only.
+- [core] Remove outstanding audio key requests when sending fails or the caller cancels. Fork-only.
+- [playback] Discard queued samples on a seek or a manual track change while preserving natural transitions. Fork-only.
+- [connect] Stop on a blocked audio key or rate-limited load instead of skipping through more songs. Leave the playing song alone when a preload is blocked. Fork-only.
 - [connect] Answer Spotify Connect commands while a transfer is in progress so moving playback to this device no longer waits for the transfer to time out. Fork-only.
 - [core] The HTTP client's TLS connector now secures the proxy tunnel, so `hyper-proxy2` needs no TLS feature. This removes rustls 0.22 and rustls-webpki 0.102 (GHSA-82j2-j2ch-gfr8, GHSA-pwjx-qhcg-rvj4, GHSA-xgp8-3hg3-c2mh, GHSA-965h-392x-2mh5) from the rustls builds. An `https://` proxy URL no longer works for HTTP requests; the access point and dealer connections never supported one. Fork-only.
 - [core] On Android, `config::OS` is `"linux"`, so a login with the desktop client id works there. Under the Android identity, login5 refused those credentials and Spirc could not start. Fork-only.

@@ -2378,9 +2378,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.16"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -3200,9 +3200,9 @@ dependencies = [
 
 [[package]]
 name = "spin"
-version = "0.9.8"
+version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spinning_top"
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "spotatui-librespot-audio"
-version = "0.8.12"
+version = "0.9.0"
 dependencies = [
  "aes",
  "bytes",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "spotatui-librespot-connect"
-version = "0.8.12"
+version = "0.9.0"
 dependencies = [
  "futures-util",
  "log",
@@ -3261,7 +3261,7 @@ dependencies = [
 
 [[package]]
 name = "spotatui-librespot-core"
-version = "0.8.12"
+version = "0.9.0"
 dependencies = [
  "aes",
  "base64",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "spotatui-librespot-metadata"
-version = "0.8.12"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "spotatui-librespot-oauth"
-version = "0.8.12"
+version = "0.9.0"
 dependencies = [
  "env_logger",
  "log",
@@ -3349,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "spotatui-librespot-playback"
-version = "0.8.12"
+version = "0.9.0"
 dependencies = [
  "alsa 0.10.0",
  "cpal",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "spotatui-librespot-protocol"
-version = "0.8.12"
+version = "0.9.0"
 dependencies = [
  "protobuf",
  "protobuf-codegen",
