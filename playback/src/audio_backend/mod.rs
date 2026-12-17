@@ -109,6 +109,10 @@ mod gstreamer;
 use self::gstreamer::GstreamerSink;
 
 #[cfg(any(feature = "rodio-backend", feature = "rodiojack-backend"))]
+mod pcm;
+#[cfg(any(feature = "rodio-backend", feature = "rodiojack-backend"))]
+pub use pcm::PcmQueue;
+#[cfg(any(feature = "rodio-backend", feature = "rodiojack-backend"))]
 mod rodio;
 #[cfg(feature = "rodio-backend")]
 use self::rodio::RodioSink;

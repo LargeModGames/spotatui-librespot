@@ -94,7 +94,15 @@ impl Converter {
 
     #[inline]
     pub fn f64_to_f32(&mut self, samples: &[f64]) -> Vec<f32> {
-        samples.iter().map(|sample| *sample as f32).collect()
+        let mut output = Vec::new();
+        self.f64_to_f32_into(samples, &mut output);
+        output
+    }
+
+    #[inline]
+    pub(crate) fn f64_to_f32_into(&mut self, samples: &[f64], output: &mut Vec<f32>) {
+        output.clear();
+        output.extend(samples.iter().map(|sample| *sample as f32));
     }
 
     #[inline]

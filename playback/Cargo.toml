@@ -22,8 +22,8 @@ gstreamer-backend = [
 jackaudio-backend = ["dep:jack"]
 portaudio-backend = ["dep:portaudio-rs"]
 pulseaudio-backend = ["dep:libpulse-binding", "dep:libpulse-simple-binding"]
-rodio-backend = ["dep:cpal", "dep:rodio"]
-rodiojack-backend = ["dep:rodio", "cpal/jack"]
+rodio-backend = ["dep:cpal", "dep:rodio", "dep:rtrb"]
+rodiojack-backend = ["dep:rodio", "cpal/jack", "dep:rtrb"]
 sdl-backend = ["dep:sdl2"]
 
 # Audio processing features
@@ -75,6 +75,7 @@ libpulse-binding = { version = "2", optional = true, default-features = false }
 libpulse-simple-binding = { version = "2", optional = true, default-features = false }
 
 # Rodio dependencies
+rtrb = { version = "0.3.4", optional = true }
 cpal = { version = "0.16", optional = true }
 rodio = { version = "0.21", optional = true, default-features = false, features = [
     "playback",
