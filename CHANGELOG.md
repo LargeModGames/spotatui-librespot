@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- [connect] Picking a track in a list plays that track: an empty `track_uri` (or `track_uid`) sent next to the one that identifies the track is ignored, instead of failing to resolve and playing the first track of the context. Port of upstream PR [#1795](https://github.com/librespot-org/librespot/pull/1795) for the spotatui fork.
 - [connect] Keep both test proxy tunnels open when checking that sign-in requests overlap. Fork-only.
 - [connect] Exercise shuffle with both an already first track and a track that needs to move, without depending on random placement in the test. Fork-only.
 - [oauth] Use the published crate name in the login examples. Fork-only.
