@@ -2610,91 +2610,6 @@ async fn deliver_load<T>(mut tx: oneshot::Sender<T>, load: impl Future<Output = 
     }
 }
 
-#[cfg(test)]
-mod load_tests {
-    use super::*;
-
-    #[test]
-    fn only_a_fresh_vorbis_start_skips_the_initial_seek() {
-        struct CountSeeks(usize);
-        impl AudioDecoder for CountSeeks {
-            fn seek(&mut self, ms: u32) -> crate::decoder::DecoderResult<u32> {
-                self.0 += 1;
-                Ok(ms)
-            }
-            fn next_packet(
-                &mut self,
-            ) -> crate::decoder::DecoderResult<Option<(AudioPacketPosition, AudioPacket)>>
-            {
-                unreachable!()
-            }
-        }
-        let mut decoder = CountSeeks(0);
-        assert_eq!(initial_position(&mut decoder, 0, true, false).unwrap(), 0);
-        assert_eq!(decoder.0, 0);
-        assert_eq!(
-            initial_position(&mut decoder, 1200, true, false).unwrap(),
-            1200
-        );
-        initial_position(&mut decoder, 0, false, false).unwrap();
-        initial_position(&mut decoder, 0, true, true).unwrap();
-        assert_eq!(decoder.0, 3);
-    }
-
-    #[tokio::test]
-    async fn an_obsolete_load_never_starts() {
-        let (tx, rx) = oneshot::channel::<()>();
-        drop(rx);
-        deliver_load(tx, async { panic!("started a cancelled load") }).await;
-    }
-
-    #[tokio::test]
-    async fn a_replaced_load_stops_waiting_for_the_network() {
-        let (tx, rx) = oneshot::channel::<()>();
-        let task = deliver_load(tx, async {
-            drop(rx);
-            std::future::pending().await
-        });
-        tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_wanted_load_reaches_the_player() {
-        let (tx, rx) = oneshot::channel();
-        deliver_load(tx, async { Some(42) }).await;
-        assert_eq!(rx.await.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    #[ignore = "offline performance benchmark"]
-    async fn perf_superseded_load() {
-        let mut times = Vec::new();
-        let mut completed = 0;
-        for _ in 0..31 {
-            let (tx, rx) = oneshot::channel();
-            let (ready, started) = oneshot::channel();
-            let task = tokio::spawn(deliver_load(tx, async move {
-                ready.send(()).unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                Some(())
-            }));
-            started.await.unwrap();
-            let now = Instant::now();
-            drop(rx);
-            task.await.unwrap();
-            times.push(now.elapsed().as_nanos());
-            if now.elapsed() >= Duration::from_millis(50) {
-                completed += 1;
-            }
-        }
-        println!("cancel ns={times:?}, >=50ms={completed}");
-        times.sort_unstable();
-        println!("median={} p95={} ns", times[15], times[29]);
-    }
-}
-
 impl Drop for PlayerInternal {
     fn drop(&mut self) {
         debug!("drop PlayerInternal[{}]", self.player_id);
@@ -2918,5 +2833,90 @@ where
 
     fn byte_len(&self) -> Option<u64> {
         Some(self.length)
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_fresh_vorbis_start_skips_the_initial_seek() {
+        struct CountSeeks(usize);
+        impl AudioDecoder for CountSeeks {
+            fn seek(&mut self, ms: u32) -> crate::decoder::DecoderResult<u32> {
+                self.0 += 1;
+                Ok(ms)
+            }
+            fn next_packet(
+                &mut self,
+            ) -> crate::decoder::DecoderResult<Option<(AudioPacketPosition, AudioPacket)>>
+            {
+                unreachable!()
+            }
+        }
+        let mut decoder = CountSeeks(0);
+        assert_eq!(initial_position(&mut decoder, 0, true, false).unwrap(), 0);
+        assert_eq!(decoder.0, 0);
+        assert_eq!(
+            initial_position(&mut decoder, 1200, true, false).unwrap(),
+            1200
+        );
+        initial_position(&mut decoder, 0, false, false).unwrap();
+        initial_position(&mut decoder, 0, true, true).unwrap();
+        assert_eq!(decoder.0, 3);
+    }
+
+    #[tokio::test]
+    async fn an_obsolete_load_never_starts() {
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(rx);
+        deliver_load(tx, async { panic!("started a cancelled load") }).await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_load_stops_waiting_for_the_network() {
+        let (tx, rx) = oneshot::channel::<()>();
+        let task = deliver_load(tx, async {
+            drop(rx);
+            std::future::pending().await
+        });
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wanted_load_reaches_the_player() {
+        let (tx, rx) = oneshot::channel();
+        deliver_load(tx, async { Some(42) }).await;
+        assert_eq!(rx.await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    #[ignore = "offline performance benchmark"]
+    async fn perf_superseded_load() {
+        let mut times = Vec::new();
+        let mut completed = 0;
+        for _ in 0..31 {
+            let (tx, rx) = oneshot::channel();
+            let (ready, started) = oneshot::channel();
+            let task = tokio::spawn(deliver_load(tx, async move {
+                ready.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Some(())
+            }));
+            started.await.unwrap();
+            let now = Instant::now();
+            drop(rx);
+            task.await.unwrap();
+            times.push(now.elapsed().as_nanos());
+            if now.elapsed() >= Duration::from_millis(50) {
+                completed += 1;
+            }
+        }
+        println!("cancel ns={times:?}, >=50ms={completed}");
+        times.sort_unstable();
+        println!("median={} p95={} ns", times[15], times[29]);
     }
 }

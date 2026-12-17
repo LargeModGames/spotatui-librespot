@@ -43,41 +43,6 @@ component! {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cancelling_one_request_preserves_the_next_response() {
-        let session = crate::Session::new(Default::default(), None);
-        let manager = session.audio_key();
-        let (first, _rx) = oneshot::channel();
-        let (second, rx) = oneshot::channel();
-        manager.lock(|inner| {
-            inner.pending.insert(1, first);
-            inner.pending.insert(2, second);
-        });
-        drop(PendingRequest { manager, seq: 1 });
-        assert_eq!(manager.lock(|inner| inner.pending.len()), 1);
-        let mut data = 2u32.to_be_bytes().to_vec();
-        data.extend([7; 16]);
-        manager.dispatch(PacketType::AesKey, data.into()).unwrap();
-        assert_eq!(rx.await.unwrap().unwrap(), AudioKey([7; 16]));
-        assert!(manager.lock(|inner| inner.pending.is_empty()));
-    }
-
-    #[tokio::test]
-    async fn failed_sends_release_pending_requests() {
-        let session = crate::Session::new(Default::default(), None);
-        let manager = session.audio_key();
-        for _ in 0..1000 {
-            let track = SpotifyId::from_raw(&[0; 16]).unwrap();
-            assert!(manager.request(track, FileId([0; 20])).await.is_err());
-        }
-        assert_eq!(manager.lock(|inner| inner.pending.len()), 0);
-    }
-}
-
 // A failed send, timeout, or cancelled load may never receive a response.
 struct PendingRequest<'a> {
     manager: &'a AudioKeyManager,
@@ -154,5 +119,40 @@ impl AudioKeyManager {
         data.write_u16::<BigEndian>(0x0000)?;
 
         self.session().send_packet(PacketType::RequestKey, data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_one_request_preserves_the_next_response() {
+        let session = crate::Session::new(Default::default(), None);
+        let manager = session.audio_key();
+        let (first, _rx) = oneshot::channel();
+        let (second, rx) = oneshot::channel();
+        manager.lock(|inner| {
+            inner.pending.insert(1, first);
+            inner.pending.insert(2, second);
+        });
+        drop(PendingRequest { manager, seq: 1 });
+        assert_eq!(manager.lock(|inner| inner.pending.len()), 1);
+        let mut data = 2u32.to_be_bytes().to_vec();
+        data.extend([7; 16]);
+        manager.dispatch(PacketType::AesKey, data.into()).unwrap();
+        assert_eq!(rx.await.unwrap().unwrap(), AudioKey([7; 16]));
+        assert!(manager.lock(|inner| inner.pending.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn failed_sends_release_pending_requests() {
+        let session = crate::Session::new(Default::default(), None);
+        let manager = session.audio_key();
+        for _ in 0..1000 {
+            let track = SpotifyId::from_raw(&[0; 16]).unwrap();
+            assert!(manager.request(track, FileId([0; 20])).await.is_err());
+        }
+        assert_eq!(manager.lock(|inner| inner.pending.len()), 0);
     }
 }

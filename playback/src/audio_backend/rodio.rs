@@ -133,17 +133,18 @@ impl PacketQueue {
         self.pending.load(Ordering::Relaxed)
     }
 
-    fn append(&self, source: impl rodio::Source + Send + 'static) {
+    fn append(&self, samples: Vec<f32>) {
         let generation = Arc::clone(&self.generation);
         let id = generation.load(Ordering::Relaxed);
         // Poll the active packet on a stereo frame boundary (352 samples at 44.1 kHz).
-        let source = source
-            .stoppable()
-            .periodic_access(Duration::from_millis(4), move |s| {
+        let source = Stereo(samples.into_iter()).stoppable().periodic_access(
+            Duration::from_millis(4),
+            move |s| {
                 if generation.load(Ordering::Relaxed) != id {
                     s.stop();
                 }
-            });
+            },
+        );
         self.pending.fetch_add(1, Ordering::Relaxed);
         self.input
             .append(rodio::source::Done::new(source, self.pending.clone()));
@@ -337,7 +338,7 @@ impl Sink for RodioSink {
             .map_err(|e| RodioError::Samples(e.to_string()))?;
         let samples_f32 = converter.f64_to_f32(samples);
         let sample_count = samples_f32.len();
-        self.output.append(Stereo(samples_f32.into_iter()));
+        self.output.append(samples_f32);
         self.queued.push_back(sample_count);
 
         self.wait_for_queue(false)
@@ -388,14 +389,14 @@ mod tests {
     fn discarding_an_active_packet_keeps_the_next_generation_intact() {
         let (mixer, mut output) = rodio::mixer::mixer(2, 44100);
         let mut queue = PacketQueue::new(&mixer);
-        let packet = |v| rodio::buffer::SamplesBuffer::new(2, 44100, vec![v; 8192]);
+        let packet = |v| vec![v; 8192];
         queue.append(packet(0.25));
         queue.append(packet(0.5));
         assert!(output.by_ref().take(2048).any(|s| s == 0.25));
         queue.discard();
         assert_eq!(queue.len(), 1);
         let stereo = [0.75, -0.75].repeat(4096);
-        queue.append(rodio::buffer::SamplesBuffer::new(2, 44100, stereo.clone()));
+        queue.append(stereo.clone());
         let next: Vec<_> = output.by_ref().take(11_000).collect();
         assert!(!next.contains(&0.5));
         let first = next.iter().position(|&s| s == 0.75).unwrap();
@@ -423,12 +424,18 @@ mod tests {
                 let (mixer, mut output) = rodio::mixer::mixer(2, rate);
                 let queue = PacketQueue::new(&mixer);
                 for packet in samples.chunks(chunk) {
-                    queue.append(Stereo(packet.to_vec().into_iter()));
+                    queue.append(packet.to_vec());
                 }
                 output.by_ref().take(12_000).collect::<Vec<_>>()
             };
             let whole = render(samples.len());
-            assert!(whole.chunks_exact(2).all(|s| s[0] >= 0. && s[1] <= 0.));
+            assert!(
+                whole
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|s| s[0] >= 0. && s[1] <= 0.)
+            );
             assert!(whole[whole.len() - 2] > 0.0 && whole[whole.len() - 1] < 0.0);
             if rate == 44100 {
                 assert_eq!(whole, samples[..whole.len()]);
@@ -450,7 +457,7 @@ mod tests {
             for run in 0..34 {
                 let start = Instant::now();
                 for packet in samples.chunks(2048) {
-                    queue.append(Stereo(packet.to_vec().into_iter()));
+                    queue.append(packet.to_vec());
                 }
                 for _ in 0..2 * hz {
                     std::hint::black_box(output.next().unwrap());
