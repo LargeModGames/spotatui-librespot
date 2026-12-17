@@ -46,6 +46,7 @@ impl Credentials {
     ///
     /// ### Example
     /// ```rust
+    /// # use spotatui_librespot_core as librespot_core;
     /// use librespot_core::authentication::Credentials;
     ///
     /// let creds = Credentials::with_password("my account", "my password");

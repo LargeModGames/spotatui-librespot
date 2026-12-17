@@ -22,6 +22,7 @@ A basic example in which the `Spirc` and `SpircTask` is used can be found here:
 ```rust
 use std::{future::Future, thread};
 
+# use spotatui_librespot_connect as librespot_connect;
 use librespot_connect::{ConnectConfig, Spirc};
 use librespot_core::{authentication::Credentials, Error, Session, SessionConfig};
 use librespot_playback::{
