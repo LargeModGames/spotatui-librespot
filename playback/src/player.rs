@@ -2067,6 +2067,11 @@ impl PlayerInternal {
     ) -> PlayerResult {
         self.send_event(PlayerEvent::PlayRequestIdChanged { play_request_id });
 
+        // An automatic transition arrives from EndOfTrack. Its last packets
+        // still belong in the output, even if the next track is already ready.
+        if matches!(&self.state, PlayerState::Playing { track_id: old, .. } if old != &track_id) {
+            self.sink.discard_pending();
+        }
         if !self.config.gapless {
             self.ensure_sink_stopped(play);
         }
@@ -2141,6 +2146,9 @@ impl PlayerInternal {
                     // This may be blocking.
                     *stream_position_ms =
                         seek_loaded(decoder, stream_loader_controller, position_ms)?;
+                    if self.sink_status == SinkStatus::Running {
+                        self.sink.discard_pending();
+                    }
                 }
 
                 // Move the info from the current state into a PlayerLoadedTrackData so we can use
@@ -2351,6 +2359,9 @@ impl PlayerInternal {
         if let Some(result) = self.state.seek(position_ms) {
             match result {
                 Ok(new_position_ms) => {
+                    if self.state.is_playing() {
+                        self.sink.discard_pending();
+                    }
                     if let PlayerState::Playing {
                         ref mut stream_position_ms,
                         ref track_id,

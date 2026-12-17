@@ -30,6 +30,9 @@ pub trait Sink {
     fn stop(&mut self) -> SinkResult<()> {
         Ok(())
     }
+    /// Abandon queued audio after a seek or manual track change. Natural
+    /// transitions and pauses keep their tail. Unbuffered sinks need no action.
+    fn discard_pending(&mut self) {}
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()>;
 }
 
