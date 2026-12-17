@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- [connect] Keep both test proxy tunnels open when checking that sign-in requests overlap. Fork-only.
 - [connect] Exercise shuffle with both an already first track and a track that needs to move, without depending on random placement in the test. Fork-only.
 - [oauth] Use the published crate name in the login examples. Fork-only.
 - [core] Remove outstanding audio key requests when sending fails or the caller cancels. Fork-only.

@@ -2183,11 +2183,17 @@ mod tests {
         };
         let session = Session::new(config, None);
         let requests = async {
-            let (first, _) = proxy.accept().await.unwrap();
-            let (second, _) = proxy.accept().await.unwrap();
+            let (mut first, _) = proxy.accept().await.unwrap();
+            let (mut second, _) = proxy.accept().await.unwrap();
             let mut lines = String::new();
-            BufReader::new(first).read_line(&mut lines).await.unwrap();
-            BufReader::new(second).read_line(&mut lines).await.unwrap();
+            BufReader::new(&mut first)
+                .read_line(&mut lines)
+                .await
+                .unwrap();
+            BufReader::new(&mut second)
+                .read_line(&mut lines)
+                .await
+                .unwrap();
             assert!(lines.contains("CONNECT clienttoken.spotify.com:443 "));
             assert!(lines.contains("CONNECT apresolve.spotify.com:443 "));
         };
