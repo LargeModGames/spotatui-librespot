@@ -184,6 +184,18 @@ fn list_outputs(host: &cpal::Host) -> Result<(), cpal::DevicesError> {
     Ok(())
 }
 
+// CPAL probes Android's default device by querying AudioTrack across
+// many format combinations. Try our preferred stereo stream first on
+// the system route. Named devices still use their advertised formats.
+#[cfg(any(test, target_os = "android"))]
+fn android_preferred_config(device: Option<&str>) -> Option<cpal::StreamConfig> {
+    device.is_none().then_some(cpal::StreamConfig {
+        sample_rate: cpal::SampleRate(SAMPLE_RATE),
+        channels: NUM_CHANNELS as cpal::ChannelCount,
+        buffer_size: cpal::BufferSize::Default,
+    })
+}
+
 fn create_sink(
     host: &cpal::Host,
     device: Option<String>,
@@ -214,6 +226,29 @@ fn create_sink(
         name.as_deref().unwrap_or("[unknown name]")
     );
 
+    let sample_format = match format {
+        AudioFormat::F64 => cpal::SampleFormat::F64,
+        AudioFormat::F32 => cpal::SampleFormat::F32,
+        AudioFormat::S32 => cpal::SampleFormat::I32,
+        AudioFormat::S24 | AudioFormat::S24_3 => cpal::SampleFormat::I24,
+        AudioFormat::S16 => cpal::SampleFormat::I16,
+    };
+
+    let open = |config: &cpal::StreamConfig| {
+        rodio::OutputStreamBuilder::default()
+            .with_device(cpal_device.clone())
+            .with_config(config)
+            .with_sample_format(sample_format)
+            .open_stream()
+    };
+    #[cfg(target_os = "android")]
+    if let Some(preferred) = android_preferred_config(device.as_deref()) {
+        if let Ok(mut stream) = open(&preferred) {
+            stream.log_on_drop(false);
+            return Ok(stream);
+        }
+    }
+
     // First try native stereo 44.1 kHz playback, then fall back to the device default sample rate
     // (some devices only support 48 kHz and Rodio will resample linearly), then fall back to
     // whatever the default device config is (like mono).
@@ -227,20 +262,7 @@ fn create_sink(
         })
         .unwrap_or(default_config);
 
-    let sample_format = match format {
-        AudioFormat::F64 => cpal::SampleFormat::F64,
-        AudioFormat::F32 => cpal::SampleFormat::F32,
-        AudioFormat::S32 => cpal::SampleFormat::I32,
-        AudioFormat::S24 | AudioFormat::S24_3 => cpal::SampleFormat::I24,
-        AudioFormat::S16 => cpal::SampleFormat::I16,
-    };
-
-    let mut stream = match rodio::OutputStreamBuilder::default()
-        .with_device(cpal_device.clone())
-        .with_config(&config.config())
-        .with_sample_format(sample_format)
-        .open_stream()
-    {
+    let mut stream = match open(&config.config()) {
         Ok(exact_stream) => exact_stream,
         Err(e) => {
             warn!("unable to create Rodio output, falling back to default: {e}");
@@ -323,6 +345,15 @@ impl RodioSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_default_android_route_tries_native_stereo_before_discovery() {
+        let config = android_preferred_config(None).unwrap();
+        assert_eq!(config.sample_rate.0, 44_100);
+        assert_eq!(config.channels, 2);
+        assert!(matches!(config.buffer_size, cpal::BufferSize::Default));
+        assert!(android_preferred_config(Some("usb")).is_none());
+    }
 
     #[test]
     fn discarding_an_active_packet_keeps_the_next_generation_intact() {
