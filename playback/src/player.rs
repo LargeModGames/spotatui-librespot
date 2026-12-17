@@ -551,7 +551,10 @@ impl Player {
             // While PlayerInternal is written as a future, it still contains blocking code.
             // It must be run by using block_on() in a dedicated thread.
             let runtime = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
-            runtime.block_on(internal);
+            // The player has this thread to itself and may stay in poll for an
+            // entire track. A single Tokio budget would stop command and
+            // loader receivers making progress until playback reached EOF.
+            runtime.block_on(tokio::task::unconstrained(internal));
 
             debug!("PlayerInternal thread finished.");
         });
@@ -1431,19 +1434,27 @@ impl Future for PlayerInternal {
         loop {
             let mut all_futures_completed_or_not_ready = true;
 
-            // process commands that were sent to us
-            let cmd = match self.commands.poll_recv(cx) {
-                Poll::Ready(None) => return Poll::Ready(()), // client has disconnected - shut down.
-                Poll::Ready(Some(cmd)) => {
-                    all_futures_completed_or_not_ready = false;
-                    Some(cmd)
-                }
-                _ => None,
-            };
-
-            if let Some(cmd) = cmd {
+            // Small notifications need no decoder or sink work. Drain a bounded
+            // burst in order so each one does not cost another audio packet.
+            for _ in 0..32 {
+                let cmd = match self.commands.poll_recv(cx) {
+                    Poll::Ready(None) => return Poll::Ready(()),
+                    Poll::Ready(Some(cmd)) => cmd,
+                    Poll::Pending => break,
+                };
+                all_futures_completed_or_not_ready = false;
+                let notification = matches!(
+                    cmd,
+                    PlayerCommand::EmitVolumeChangedEvent(_)
+                        | PlayerCommand::EmitRepeatChangedEvent { .. }
+                        | PlayerCommand::EmitShuffleChangedEvent(_)
+                        | PlayerCommand::EmitAutoPlayChangedEvent(_)
+                );
                 if let Err(e) = self.handle_command(cmd) {
                     error!("Error handling command: {e}");
+                }
+                if !notification {
+                    break;
                 }
             }
 
