@@ -60,8 +60,8 @@ jobs:
       - name: Clippy
         shell: bash
         run: cargo clippy --locked $PACKAGES --features "$FEATURES" -- -D warnings
-      # Unit tests only: the integration tests, doc tests and examples still
-      # import the upstream crate names and do not compile after the rename.
+      # Run the offline player controls and doctests. Only test_connection
+      # attempts to log in to Spotify with invalid credentials.
       - name: Test
         shell: bash
-        run: cargo test --locked $PACKAGES --features "$FEATURES" --lib
+        run: cargo test --locked $PACKAGES --features "$FEATURES" -- --skip test_connection

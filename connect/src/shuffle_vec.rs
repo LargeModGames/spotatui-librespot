@@ -151,48 +151,21 @@ mod test {
         const MAX_RANGE: usize = 200;
 
         let (base_vec, seed) = base(0..MAX_RANGE);
-        let rand_first = rand::rng().random_range(0..MAX_RANGE);
+        let mut shuffled = base_vec.clone();
+        shuffled.shuffle_with_seed(seed, |_| false);
 
-        let mut shuffled_with_first = base_vec.clone();
-        shuffled_with_first.shuffle_with_seed(seed, |i| i == &rand_first);
+        // The requested item may already be first. Exercise that case and
+        // a real swap with the same permutation on every run.
+        for position in [0, MAX_RANGE / 2, MAX_RANGE - 1] {
+            let first = shuffled[position];
+            let mut actual = base_vec.clone();
+            actual.shuffle_with_seed(seed, |i| *i == first);
 
-        assert_eq!(
-            Some(&rand_first),
-            shuffled_with_first.first(),
-            "after shuffling the first is expected to be the given item"
-        );
-
-        let mut shuffled_without_first = base_vec.clone();
-        shuffled_without_first.shuffle_with_seed(seed, |_| false);
-
-        let mut switched_positions = Vec::with_capacity(2);
-        for (i, without_first_value) in shuffled_without_first.iter().enumerate() {
-            if without_first_value != &shuffled_with_first[i] {
-                switched_positions.push(i);
-            } else {
-                assert_eq!(
-                    without_first_value, &shuffled_with_first[i],
-                    "shuffling with the same seed has the same result"
-                );
-            }
+            let mut expected = shuffled.clone();
+            expected.swap(0, position);
+            assert_eq!(actual, expected);
+            actual.unshuffle();
+            assert_eq!(actual, base_vec);
         }
-
-        assert_eq!(
-            switched_positions.len(),
-            2,
-            "only the switched positions should be different"
-        );
-
-        assert_eq!(
-            shuffled_with_first[switched_positions[0]],
-            shuffled_without_first[switched_positions[1]],
-            "the switched values should be equal"
-        );
-
-        assert_eq!(
-            shuffled_with_first[switched_positions[1]],
-            shuffled_without_first[switched_positions[0]],
-            "the switched values should be equal"
-        )
     }
 }

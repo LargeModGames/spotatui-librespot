@@ -1,6 +1,6 @@
 use std::env;
 
-use librespot_oauth::OAuthClientBuilder;
+use spotatui_librespot_oauth::OAuthClientBuilder;
 
 const SPOTIFY_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 const SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";

@@ -10,16 +10,16 @@ This fork is part of [spotatui](https://github.com/LargeModGames/spotatui): a me
 
 ## Checks
 
-CI checks the formatting on Linux, and runs clippy and the unit tests on Linux, Windows and macOS, each with the playback backend spotatui uses there (`alsa-backend`, `rodio-backend`, `portaudio-backend`). On Linux:
+CI checks the formatting on Linux, and runs clippy and the offline tests on Linux, Windows and macOS, each with the playback backend spotatui uses there (`alsa-backend`, `rodio-backend`, `portaudio-backend`). On Linux:
 
 ```bash
 P="-p spotatui-librespot-core -p spotatui-librespot-connect -p spotatui-librespot-oauth -p spotatui-librespot-metadata -p spotatui-librespot-protocol -p spotatui-librespot-audio -p spotatui-librespot-playback"
 cargo fmt --all -- --check
 cargo clippy --locked $P --features spotatui-librespot-playback/alsa-backend -- -D warnings
-cargo test --locked $P --features spotatui-librespot-playback/alsa-backend --lib
+cargo test --locked $P --features spotatui-librespot-playback/alsa-backend -- --skip test_connection
 ```
 
-Only the unit tests run: the integration tests, doc tests and examples still import the upstream crate names and do not compile after the rename.
+This includes the player control tests with a local audio fixture and a silent sink. The skipped connection test attempts to log in to Spotify with invalid credentials.
 
 ## Changelog
 
