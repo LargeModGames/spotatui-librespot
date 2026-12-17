@@ -1,7 +1,13 @@
 use std::collections::VecDeque;
 use std::process::exit;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use rodio::Source;
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use thiserror::Error;
@@ -72,8 +78,87 @@ impl From<cpal::SupportedStreamConfigsError> for RodioError {
     }
 }
 
+// Expose one fixed stereo stream to the mixer. Otherwise an empty queue
+// initially reports mono, and each packet boundary can reset the resampler.
+// The same adapter lets each packet own the converter's Vec without copying it.
+struct Stereo<I>(I);
+
+impl<I: Iterator<Item = f32>> Iterator for Stereo<I> {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        self.0.next()
+    }
+}
+
+impl<I: Iterator<Item = f32>> rodio::Source for Stereo<I> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        NUM_CHANNELS as u16
+    }
+
+    fn sample_rate(&self) -> u32 {
+        SAMPLE_RATE
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+// The player already owns volume, position and pause. Feeding Rodio's
+// queue directly avoids duplicating those controls and their per-packet locks.
+struct PacketQueue {
+    input: Arc<rodio::queue::SourcesQueueInput>,
+    pending: Arc<AtomicUsize>,
+    generation: Arc<AtomicUsize>,
+}
+
+impl PacketQueue {
+    fn new(mixer: &rodio::mixer::Mixer) -> Self {
+        let (input, output) = rodio::queue::queue(true);
+        mixer.add(Stereo(output));
+        Self {
+            input,
+            pending: Arc::default(),
+            generation: Arc::default(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    fn append(&self, source: impl rodio::Source + Send + 'static) {
+        let generation = Arc::clone(&self.generation);
+        let id = generation.load(Ordering::Relaxed);
+        // Poll the active packet on a stereo frame boundary (352 samples at 44.1 kHz).
+        let source = source
+            .stoppable()
+            .periodic_access(Duration::from_millis(4), move |s| {
+                if generation.load(Ordering::Relaxed) != id {
+                    s.stop();
+                }
+            });
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        self.input
+            .append(rodio::source::Done::new(source, self.pending.clone()));
+    }
+
+    fn discard(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        // Done decrements on exhaustion. Unstarted sources never get polled.
+        self.pending
+            .fetch_sub(self.input.clear(), Ordering::Relaxed);
+    }
+}
+
 pub struct RodioSink {
-    rodio_sink: rodio::Sink,
+    output: PacketQueue,
     _stream: rodio::OutputStream,
     /// The sample count of each packet still in the sink, oldest first.
     queued: VecDeque<usize>,
@@ -149,7 +234,7 @@ fn create_sink(
     host: &cpal::Host,
     device: Option<String>,
     format: AudioFormat,
-) -> Result<(rodio::Sink, rodio::OutputStream), RodioError> {
+) -> Result<rodio::OutputStream, RodioError> {
     let cpal_device = match device.as_deref() {
         Some("?") => match list_outputs(host) {
             Ok(()) => exit(0),
@@ -212,8 +297,7 @@ fn create_sink(
     // disable logging on stream drop
     stream.log_on_drop(false);
 
-    let sink = rodio::Sink::connect_new(stream.mixer());
-    Ok((sink, stream))
+    Ok(stream)
 }
 
 pub fn open(host: cpal::Host, device: Option<String>, format: AudioFormat) -> RodioSink {
@@ -222,26 +306,29 @@ pub fn open(host: cpal::Host, device: Option<String>, format: AudioFormat) -> Ro
         host.id().name()
     );
 
-    let (sink, stream) = create_sink(&host, device, format).unwrap();
+    let stream = create_sink(&host, device, format).unwrap();
 
     debug!("Rodio sink was created");
     RodioSink {
-        rodio_sink: sink,
+        output: PacketQueue::new(stream.mixer()),
         _stream: stream,
         queued: VecDeque::new(),
     }
 }
 
 impl Sink for RodioSink {
-    fn start(&mut self) -> SinkResult<()> {
-        self.rodio_sink.play();
+    fn stop(&mut self) -> SinkResult<()> {
+        // The player treats stop errors as fatal. A lost device must not
+        // strand it waiting for the tail or replay those samples on recovery.
+        if self.wait_for_queue(true).is_err() {
+            self.discard_pending();
+        }
         Ok(())
     }
 
-    fn stop(&mut self) -> SinkResult<()> {
-        self.rodio_sink.sleep_until_end();
-        self.rodio_sink.pause();
-        Ok(())
+    fn discard_pending(&mut self) {
+        self.output.discard();
+        self.queued.clear();
     }
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
@@ -250,24 +337,31 @@ impl Sink for RodioSink {
             .map_err(|e| RodioError::Samples(e.to_string()))?;
         let samples_f32 = converter.f64_to_f32(samples);
         let sample_count = samples_f32.len();
-        let source = rodio::buffer::SamplesBuffer::new(
-            NUM_CHANNELS as cpal::ChannelCount,
-            SAMPLE_RATE,
-            samples_f32,
-        );
-        self.rodio_sink.append(source);
+        self.output.append(Stereo(samples_f32.into_iter()));
         self.queued.push_back(sample_count);
 
+        self.wait_for_queue(false)
+    }
+}
+
+impl RodioSink {
+    fn wait_for_queue(&mut self, drain: bool) -> SinkResult<()> {
+        let mut progress = Instant::now();
         loop {
-            let played = self.queued.len().saturating_sub(self.rodio_sink.len());
-            self.queued.drain(..played);
-            if !is_full(&self.queued) {
-                break;
+            let pending = self.output.len();
+            let played = self.queued.len().saturating_sub(pending);
+            if played > 0 {
+                self.queued.drain(..played);
+                progress = Instant::now();
             }
-            // sleep and wait for rodio to drain a bit
+            if pending == 0 || (!drain && !is_full(&self.queued)) {
+                return Ok(());
+            }
+            if progress.elapsed() >= Duration::from_secs(2) {
+                return Err(SinkError::OnWrite("audio queue stopped draining".into()));
+            }
             thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
     }
 }
 
@@ -289,6 +383,85 @@ impl RodioSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarding_an_active_packet_keeps_the_next_generation_intact() {
+        let (mixer, mut output) = rodio::mixer::mixer(2, 44100);
+        let mut queue = PacketQueue::new(&mixer);
+        let packet = |v| rodio::buffer::SamplesBuffer::new(2, 44100, vec![v; 8192]);
+        queue.append(packet(0.25));
+        queue.append(packet(0.5));
+        assert!(output.by_ref().take(2048).any(|s| s == 0.25));
+        queue.discard();
+        assert_eq!(queue.len(), 1);
+        let stereo = [0.75, -0.75].repeat(4096);
+        queue.append(rodio::buffer::SamplesBuffer::new(2, 44100, stereo.clone()));
+        let next: Vec<_> = output.by_ref().take(11_000).collect();
+        assert!(!next.contains(&0.5));
+        let first = next.iter().position(|&s| s == 0.75).unwrap();
+        // One sample was consumed before requesting the discard.
+        assert_eq!((first + 1) % 2, 0);
+        assert!(first < 1024);
+        assert_eq!(&next[first..first + stereo.len()], stereo);
+        assert_eq!(queue.len(), 0);
+        queue.discard();
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn continuous_stereo_does_not_depend_on_decoder_packet_boundaries() {
+        let samples: Vec<_> = (0..10_000)
+            .flat_map(|i| {
+                [
+                    0.25 + (i % 201) as f32 / 500.0,
+                    -0.3 - (i % 59) as f32 / 200.0,
+                ]
+            })
+            .collect();
+        for rate in [44100, 48000, 96000] {
+            let render = |chunk| {
+                let (mixer, mut output) = rodio::mixer::mixer(2, rate);
+                let queue = PacketQueue::new(&mixer);
+                for packet in samples.chunks(chunk) {
+                    queue.append(Stereo(packet.to_vec().into_iter()));
+                }
+                output.by_ref().take(12_000).collect::<Vec<_>>()
+            };
+            let whole = render(samples.len());
+            assert!(whole.chunks_exact(2).all(|s| s[0] >= 0. && s[1] <= 0.));
+            assert!(whole[whole.len() - 2] > 0.0 && whole[whole.len() - 1] < 0.0);
+            if rate == 44100 {
+                assert_eq!(whole, samples[..whole.len()]);
+            }
+            for len in [256, 2048, 8192] {
+                assert!(render(len) == whole, "rate {rate}, packet size {len}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "offline performance benchmark"]
+    fn perf_rodio_mixer() {
+        let samples = [0.25, -0.5].repeat(SAMPLE_RATE as usize);
+        for hz in [44100, 48000] {
+            let (mixer, mut output) = rodio::mixer::mixer(2, hz);
+            let queue = PacketQueue::new(&mixer);
+            let mut times = Vec::new();
+            for run in 0..34 {
+                let start = Instant::now();
+                for packet in samples.chunks(2048) {
+                    queue.append(Stereo(packet.to_vec().into_iter()));
+                }
+                for _ in 0..2 * hz {
+                    std::hint::black_box(output.next().unwrap());
+                }
+                if run >= 3 {
+                    times.push(start.elapsed().as_nanos());
+                }
+            }
+            println!("perf stereo_mixer_{hz} batch=1 ns={times:?}");
+        }
+    }
 
     #[test]
     fn short_packets_fill_the_sink_by_samples_not_by_count() {
