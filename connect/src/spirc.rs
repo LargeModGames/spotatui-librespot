@@ -1025,7 +1025,11 @@ impl SpircTask {
                 self.handle_preload_next_track();
                 return Ok(());
             }
-            PlayerEvent::Unavailable { track_id, .. } => {
+            // The player follows a blocked load with Stopped. Do not mark
+            // that song unavailable or issue another load for the same error.
+            PlayerEvent::Unavailable {
+                track_id, reason, ..
+            } if reason.can_skip() => {
                 self.handle_unavailable(&track_id)?;
                 if self.connect_state.current_track(|t| &t.uri) == &track_id.to_uri() {
                     self.handle_next(None)?

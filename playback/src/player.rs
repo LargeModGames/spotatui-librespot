@@ -31,8 +31,7 @@ use crate::{
     mixer::VolumeGetter,
 };
 use futures_util::{
-    StreamExt, TryFutureExt, future, future::FusedFuture,
-    stream::futures_unordered::FuturesUnordered,
+    FutureExt, StreamExt, future, future::FusedFuture, stream::futures_unordered::FuturesUnordered,
 };
 use librespot_metadata::{audio::UniqueFields, track::Tracks};
 
@@ -76,6 +75,33 @@ pub enum SinkStatus {
 
 pub type SinkEventCallback = Box<dyn Fn(SinkStatus) + Send>;
 
+// Several fast manual skips can request keys for every intermediate song.
+// Advance Connect's cursor for every press. Only a third consecutive cold
+// load within the window waits for the user to settle on a track.
+const SKIP_WINDOW: Duration = Duration::from_millis(300);
+
+#[derive(Default)]
+struct LoadBurst {
+    previous: Option<Instant>,
+    rapid: bool,
+}
+
+impl LoadBurst {
+    fn deadline(&mut self, now: Instant, manual_remote: bool) -> Option<Instant> {
+        if !manual_remote {
+            *self = Self::default();
+            return None;
+        }
+        let rapid = self
+            .previous
+            .replace(now)
+            .is_some_and(|last| now.duration_since(last) < SKIP_WINDOW);
+        let defer = rapid && self.rapid;
+        self.rapid = rapid;
+        defer.then(|| now + SKIP_WINDOW)
+    }
+}
+
 struct PlayerInternal {
     session: Session,
     config: PlayerConfig,
@@ -84,6 +110,7 @@ struct PlayerInternal {
 
     state: PlayerState,
     preload: PlayerPreload,
+    load_burst: LoadBurst,
     sink: Box<dyn Sink>,
     sink_status: SinkStatus,
     sink_event_callback: Option<SinkEventCallback>,
@@ -220,8 +247,9 @@ pub enum PlayerEvent {
         play_request_id: u64,
         track_id: SpotifyUri,
     },
-    // The player was unable to load the requested track.
+    // A missing audio key is not a permanent failure of this track.
     Unavailable {
+        reason: LoadFailure,
         play_request_id: u64,
         track_id: SpotifyUri,
     },
@@ -528,6 +556,7 @@ impl Player {
 
                 state: PlayerState::Stopped,
                 preload: PlayerPreload::None,
+                load_burst: LoadBurst::default(),
                 sink: sink_builder(),
                 sink_status: SinkStatus::Closed,
                 sink_event_callback: None,
@@ -753,11 +782,38 @@ struct PlayerLoadedTrackData {
     is_explicit: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadFailure {
+    /// This item could not be played. Connect may advance to the next item.
+    Unavailable,
+    /// The file could not be opened without an audio key.
+    AudioKey,
+    /// The service refused a metadata or audio request due to its limits.
+    ResourceExhausted,
+}
+
+impl LoadFailure {
+    fn from_request(error: &Error) -> Self {
+        match error.kind {
+            crate::core::error::ErrorKind::ResourceExhausted => Self::ResourceExhausted,
+            _ => Self::Unavailable,
+        }
+    }
+
+    /// Only a track-specific failure should make Connect try another track.
+    pub fn can_skip(self) -> bool {
+        self == Self::Unavailable
+    }
+}
+
+type LoadResult = Result<PlayerLoadedTrackData, LoadFailure>;
+type Loader = Pin<Box<dyn FusedFuture<Output = LoadResult> + Send>>;
+
 enum PlayerPreload {
     None,
     Loading {
         track_id: SpotifyUri,
-        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>,
+        loader: Loader,
     },
     Ready {
         track_id: SpotifyUri,
@@ -802,7 +858,7 @@ enum PlayerState {
         track_id: SpotifyUri,
         play_request_id: u64,
         start_playback: bool,
-        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>,
+        loader: Loader,
     },
     Paused {
         track_id: SpotifyUri,
@@ -1010,6 +1066,16 @@ impl PlayerState {
     }
 }
 
+// The Spotify metadata page has already been skipped. Feeding ciphertext
+// into the generic probe can trigger an MPEG sync search across the file.
+fn check_clear_ogg(file: &mut (impl Read + Seek)) -> Result<(), LoadFailure> {
+    let mut magic = [0; 5];
+    if file.read_exact(&mut magic).is_err() || &magic != b"OggS\x00" {
+        return Err(LoadFailure::AudioKey);
+    }
+    file.rewind().map_err(|_| LoadFailure::AudioKey)
+}
+
 struct PlayerTrackLoader {
     session: Session,
     config: PlayerConfig,
@@ -1068,33 +1134,28 @@ impl PlayerTrackLoader {
         Some(data_rate.ceil() as usize)
     }
 
-    async fn load_track(
-        &self,
-        track_uri: SpotifyUri,
-        position_ms: u32,
-    ) -> Option<PlayerLoadedTrackData> {
+    async fn load_track(&self, track_uri: SpotifyUri, position_ms: u32) -> LoadResult {
         match track_uri {
             SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } => {
                 self.load_remote_track(track_uri, position_ms).await
             }
-            SpotifyUri::Local { .. } => self.load_local_track(track_uri, position_ms).await,
+            SpotifyUri::Local { .. } => self
+                .load_local_track(track_uri, position_ms)
+                .await
+                .ok_or(LoadFailure::Unavailable),
             _ => {
                 error!("Cannot handle load of track with URI: <{track_uri}>",);
-                None
+                Err(LoadFailure::Unavailable)
             }
         }
     }
 
-    async fn load_remote_track(
-        &self,
-        track_uri: SpotifyUri,
-        position_ms: u32,
-    ) -> Option<PlayerLoadedTrackData> {
+    async fn load_remote_track(&self, track_uri: SpotifyUri, position_ms: u32) -> LoadResult {
         let track_id: SpotifyId = match (&track_uri).try_into() {
             Ok(id) => id,
             Err(_) => {
                 warn!("<{track_uri}> could not be converted to a base62 ID");
-                return None;
+                return Err(LoadFailure::Unavailable);
             }
         };
 
@@ -1103,12 +1164,12 @@ impl PlayerTrackLoader {
                 Some(audio) => audio,
                 None => {
                     warn!("spotify:track:<{}> is not available", track_id.to_base62());
-                    return None;
+                    return Err(LoadFailure::Unavailable);
                 }
             },
             Err(e) => {
                 error!("Unable to load audio item: {e:?}");
-                return None;
+                return Err(LoadFailure::from_request(&e));
             }
         };
 
@@ -1161,11 +1222,13 @@ impl PlayerTrackLoader {
                         "<{}> is not available in any supported format",
                         audio_item.name
                     );
-                    return None;
+                    return Err(LoadFailure::Unavailable);
                 }
             };
 
-        let bytes_per_second = self.stream_data_rate(format)?;
+        let bytes_per_second = self
+            .stream_data_rate(format)
+            .ok_or(LoadFailure::Unavailable)?;
 
         // This is only a loop to be able to reload the file if an error occurred
         // while opening a cached file.
@@ -1181,25 +1244,23 @@ impl PlayerTrackLoader {
                 Ok(encrypted_file) => encrypted_file,
                 Err(e) => {
                     error!("Unable to load encrypted file: {e:?}");
-                    return None;
+                    return Err(LoadFailure::from_request(&e));
                 }
             };
 
             let is_cached = encrypted_file.is_cached();
 
-            let stream_loader_controller = encrypted_file.get_stream_loader_controller().ok()?;
+            let stream_loader_controller = encrypted_file
+                .get_stream_loader_controller()
+                .map_err(|_| LoadFailure::Unavailable)?;
 
-            // Not all audio files are encrypted. If we can't get a key, try loading the track
-            // without decryption. If the file was encrypted after all, the decoder will fail
-            // parsing and bail out, so we should be safe from outputting ear-piercing noise.
-            let key = match key {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    warn!("Unable to load key, continuing without decryption: {e}");
-                    None
-                }
-            };
-
+            // Some files really are unencrypted. After a key failure only
+            // pass plausible clear audio to the decoder; a missing key does
+            // not mean a cached file is corrupt.
+            let key = key
+                .inspect_err(|e| warn!("Unable to load audio key: {e}"))
+                .ok();
+            let missing_key = key.is_none();
             let mut decrypted_file = AudioDecrypt::new(key, encrypted_file);
 
             let is_ogg_vorbis = AudioFiles::is_ogg_vorbis(format);
@@ -1212,7 +1273,7 @@ impl PlayerTrackLoader {
                 (0, None)
             };
 
-            let audio_file = match Subfile::new(
+            let mut audio_file = match Subfile::new(
                 decrypted_file,
                 offset,
                 stream_loader_controller.len() as u64,
@@ -1220,9 +1281,13 @@ impl PlayerTrackLoader {
                 Ok(audio_file) => audio_file,
                 Err(e) => {
                     error!("PlayerTrackLoader::load_track error opening subfile: {e}");
-                    return None;
+                    return Err(LoadFailure::Unavailable);
                 }
             };
+
+            if missing_key && is_ogg_vorbis {
+                check_clear_ogg(&mut audio_file)?;
+            }
 
             let mut symphonia_decoder = |audio_file, format| {
                 SymphoniaDecoder::new(audio_file, format).map(|mut decoder| {
@@ -1257,6 +1322,7 @@ impl PlayerTrackLoader {
 
             let mut decoder = match decoder_type {
                 Ok(decoder) => decoder,
+                Err(_) if missing_key => return Err(LoadFailure::AudioKey),
                 Err(e) if is_cached => {
                     warn!("Unable to read cached audio file: {e}. Trying to download it.");
 
@@ -1264,12 +1330,12 @@ impl PlayerTrackLoader {
                         Some(cache) => {
                             if cache.remove_file(file_id).is_err() {
                                 error!("Error removing file from cache");
-                                return None;
+                                return Err(LoadFailure::Unavailable);
                             }
                         }
                         None => {
                             error!("If the audio file is cached, a cache should exist");
-                            return None;
+                            return Err(LoadFailure::Unavailable);
                         }
                     }
 
@@ -1278,7 +1344,7 @@ impl PlayerTrackLoader {
                 }
                 Err(e) => {
                     error!("Unable to read audio file: {e}");
-                    return None;
+                    return Err(LoadFailure::Unavailable);
                 }
             };
 
@@ -1306,7 +1372,7 @@ impl PlayerTrackLoader {
                     error!(
                         "PlayerTrackLoader::load_track error seeking to starting position {position_ms}: {e}"
                     );
-                    return None;
+                    return Err(LoadFailure::Unavailable);
                 }
             };
 
@@ -1317,7 +1383,7 @@ impl PlayerTrackLoader {
 
             info!("<{}> ({} ms) loaded", audio_item.name, duration_ms);
 
-            return Some(PlayerLoadedTrackData {
+            return Ok(PlayerLoadedTrackData {
                 decoder,
                 normalisation_data,
                 stream_loader_controller,
@@ -1494,14 +1560,19 @@ impl Future for PlayerInternal {
                                 exit(1);
                             }
                         }
-                        Poll::Ready(Err(e)) => {
-                            error!(
-                                "Skipping to next track, unable to load track <{track_id:?}>: {e:?}"
-                            );
+                        Poll::Ready(Err(reason)) => {
+                            error!("Unable to load track <{track_id:?}>: {reason:?}");
                             self.send_event(PlayerEvent::Unavailable {
                                 track_id,
                                 play_request_id,
-                            })
+                                reason,
+                            });
+                            if !reason.can_skip() {
+                                // Stop this request before Connect can advance to an
+                                // unrelated track. A later explicit load still works.
+                                self.preload = PlayerPreload::None;
+                                self.handle_player_stop();
+                            }
                         }
                         Poll::Pending => (),
                     }
@@ -1525,7 +1596,11 @@ impl Future for PlayerInternal {
                             loaded_track: Box::new(loaded_track),
                         };
                     }
-                    Poll::Ready(Err(_)) => {
+                    Poll::Ready(Err(reason)) if !reason.can_skip() => {
+                        // A blocked speculative request must not affect the current track.
+                        self.preload = PlayerPreload::None;
+                    }
+                    Poll::Ready(Err(reason)) => {
                         debug!("Unable to preload {track_id:?}");
                         self.preload = PlayerPreload::None;
                         // Let Spirc know that the track was unavailable.
@@ -1539,6 +1614,7 @@ impl Future for PlayerInternal {
                             self.send_event(PlayerEvent::Unavailable {
                                 track_id,
                                 play_request_id,
+                                reason,
                             });
                         }
                     }
@@ -2283,8 +2359,17 @@ impl PlayerInternal {
         self.preload = PlayerPreload::None;
 
         // If we don't have a loader yet, create one from scratch.
-        let loader =
-            loader.unwrap_or_else(|| Box::pin(self.load_track(track_id.clone(), position_ms)));
+        let loader = loader.unwrap_or_else(|| {
+            let manual_remote = !matches!(
+                self.state,
+                PlayerState::EndOfTrack { .. } | PlayerState::Stopped
+            ) && matches!(
+                track_id,
+                SpotifyUri::Track { .. } | SpotifyUri::Episode { .. }
+            ) && position_ms == 0;
+            let deadline = self.load_burst.deadline(Instant::now(), manual_remote);
+            Box::pin(self.load_track(track_id.clone(), position_ms, deadline))
+        });
 
         // Set ourselves to a loading state.
         self.state = PlayerState::Loading {
@@ -2340,7 +2425,7 @@ impl PlayerInternal {
 
         // schedule the preload of the current track if desired.
         if preload_track {
-            let loader = self.load_track(track_id.clone(), 0);
+            let loader = self.load_track(track_id.clone(), 0, None);
             self.preload = PlayerPreload::Loading {
                 track_id,
                 loader: Box::pin(loader),
@@ -2550,7 +2635,8 @@ impl PlayerInternal {
         &mut self,
         spotify_uri: SpotifyUri,
         position_ms: u32,
-    ) -> impl FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send + 'static {
+        deadline: Option<Instant>,
+    ) -> impl FusedFuture<Output = LoadResult> + Send + 'static {
         // This method creates a future that returns the loaded stream and associated info.
         // Ideally all work should be done using asynchronous code. However, seek() on the
         // audio stream is implemented in a blocking fashion. Thus, we can't turn it into future
@@ -2563,26 +2649,34 @@ impl PlayerInternal {
             local_file_lookup: self.local_file_lookup.clone(),
         };
 
-        let (result_tx, result_rx) = oneshot::channel();
+        let handles = self.load_handles.clone();
+        async move {
+            // Dropping a superseded loader also drops this timer, before it
+            // creates a thread, looks up metadata or requests an audio key.
+            if let Some(deadline) = deadline {
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+            let (result_tx, result_rx) = oneshot::channel();
+            let load_handles_clone = handles.clone();
+            let handle = tokio::runtime::Handle::current();
+            {
+                // Register before the thread can remove itself, even on immediate cancellation.
+                let mut load_handles = handles.lock().expect(LOAD_HANDLES_POISON_MSG);
+                let load_handle = thread::spawn(move || {
+                    handle.block_on(deliver_load(
+                        result_tx,
+                        loader.load_track(spotify_uri, position_ms),
+                    ));
 
-        let load_handles_clone = self.load_handles.clone();
-        let handle = tokio::runtime::Handle::current();
-
-        // Register before the thread can remove itself, even on immediate cancellation.
-        let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
-        let load_handle = thread::spawn(move || {
-            handle.block_on(deliver_load(
-                result_tx,
-                loader.load_track(spotify_uri, position_ms),
-            ));
-
-            let mut load_handles = load_handles_clone.lock().expect(LOAD_HANDLES_POISON_MSG);
-            load_handles.remove(&thread::current().id());
-        });
-
-        load_handles.insert(load_handle.thread().id(), load_handle);
-
-        result_rx.map_err(|_| ())
+                    let mut load_handles =
+                        load_handles_clone.lock().expect(LOAD_HANDLES_POISON_MSG);
+                    load_handles.remove(&thread::current().id());
+                });
+                load_handles.insert(load_handle.thread().id(), load_handle);
+            }
+            result_rx.await.unwrap_or(Err(LoadFailure::Unavailable))
+        }
+        .fuse()
     }
 
     fn preload_data_before_playback(&mut self) -> PlayerResult {
@@ -2610,14 +2704,12 @@ impl PlayerInternal {
 
 // Dropping a superseded loader closes the receiver. Stop at the next
 // asynchronous boundary, including before the first request if already stale.
-async fn deliver_load<T>(mut tx: oneshot::Sender<T>, load: impl Future<Output = Option<T>>) {
+async fn deliver_load<T>(mut tx: oneshot::Sender<T>, load: impl Future<Output = T>) {
     tokio::select! {
         biased;
         _ = tx.closed() => {}
         data = load => {
-            if let Some(data) = data {
-                let _ = tx.send(data);
-            }
+            let _ = tx.send(data);
         }
     }
 }
@@ -2853,6 +2945,112 @@ mod load_tests {
     use super::*;
 
     #[test]
+    fn only_track_specific_failures_can_advance_connect() {
+        let limit = Error::resource_exhausted("busy");
+        assert_eq!(
+            LoadFailure::from_request(&limit),
+            LoadFailure::ResourceExhausted
+        );
+        assert!(!LoadFailure::from_request(&limit).can_skip());
+        assert!(!LoadFailure::AudioKey.can_skip());
+        assert!(LoadFailure::from_request(&Error::unavailable("track")).can_skip());
+    }
+
+    #[test]
+    fn only_a_burst_of_cold_skips_waits_for_the_last_selection() {
+        let start = Instant::now();
+        let mut burst = LoadBurst::default();
+        for n in 0..19 {
+            let time = start + Duration::from_millis(220 * n);
+            assert_eq!(
+                burst.deadline(time, true),
+                (n >= 2).then(|| time + SKIP_WINDOW)
+            );
+        }
+        // A natural transition or local source is never delayed and breaks the burst.
+        assert_eq!(burst.deadline(start + Duration::from_secs(4), false), None);
+        assert_eq!(
+            burst.deadline(start + Duration::from_millis(4100), true),
+            None
+        );
+        assert_eq!(
+            burst.deadline(start + Duration::from_millis(4200), true),
+            None
+        );
+        assert_eq!(
+            burst.deadline(start + Duration::from_millis(4500), true),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_key_stops_before_probing_or_discarding_an_opaque_ogg() {
+        let mut bytes = vec![0x92; 128 * 1024];
+        let offset = SPOTIFY_OGG_HEADER_END as usize;
+        let mut input =
+            Subfile::new(io::Cursor::new(&bytes), offset as u64, bytes.len() as u64).unwrap();
+        assert_eq!(check_clear_ogg(&mut input), Err(LoadFailure::AudioKey));
+        assert_eq!(input.stream_position().unwrap(), 5);
+        assert_eq!(
+            check_clear_ogg(&mut io::Cursor::new(b"Ogg")),
+            Err(LoadFailure::AudioKey)
+        );
+
+        bytes[offset..offset + 5].copy_from_slice(b"OggS\x00");
+        let mut clear =
+            Subfile::new(io::Cursor::new(&bytes), offset as u64, bytes.len() as u64).unwrap();
+        check_clear_ogg(&mut clear).unwrap();
+        assert_eq!(clear.stream_position().unwrap(), 0);
+        let mut head = [0; 5];
+        clear.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"OggS\x00");
+    }
+
+    #[test]
+    #[ignore = "offline performance benchmark"]
+    fn perf_missing_audio_key() {
+        // Same opaque inputs on both paths. No account, audio or network.
+        let mut seed = 0xcafe_beefu32;
+        let mut baseline = Vec::new();
+        let mut guarded = Vec::new();
+        for round in 0..34 {
+            let bytes: Arc<[u8]> = (0..256 * 1024)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                })
+                .collect::<Vec<_>>()
+                .into();
+            for guard in [round % 2 == 0, round % 2 != 0] {
+                let start = Instant::now();
+                for _ in 0..64 {
+                    let mut hint = Hint::new();
+                    hint.mime_type("audio/ogg");
+                    let mut stream = Subfile::new(
+                        io::Cursor::new(bytes.clone()),
+                        SPOTIFY_OGG_HEADER_END,
+                        bytes.len() as u64,
+                    )
+                    .unwrap();
+                    let invalid = (guard
+                        && check_clear_ogg(std::hint::black_box(&mut stream)).is_err())
+                        || SymphoniaDecoder::new(stream, hint).is_err();
+                    assert!(invalid);
+                }
+                let ns = start.elapsed().as_nanos() / 64;
+                if round >= 3 {
+                    if guard {
+                        guarded.push(ns);
+                    } else {
+                        baseline.push(ns);
+                    }
+                }
+            }
+        }
+        println!("probe_ns={baseline:?} guarded_ns={guarded:?}");
+    }
+
+    #[test]
     fn transport_commands_wake_the_player_even_when_they_arrive_before_parking() {
         let (tx, mut commands) = mpsc::unbounded_channel();
         let (done, woke) = std::sync::mpsc::channel();
@@ -2925,7 +3123,7 @@ mod load_tests {
     #[tokio::test]
     async fn a_wanted_load_reaches_the_player() {
         let (tx, rx) = oneshot::channel();
-        deliver_load(tx, async { Some(42) }).await;
+        deliver_load(tx, async { 42 }).await;
         assert_eq!(rx.await.unwrap(), 42);
     }
 
@@ -2940,7 +3138,6 @@ mod load_tests {
             let task = tokio::spawn(deliver_load(tx, async move {
                 ready.send(()).unwrap();
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                Some(())
             }));
             started.await.unwrap();
             let now = Instant::now();
