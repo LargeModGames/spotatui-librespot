@@ -5,10 +5,12 @@
 
 use super::{SinkError, SinkResult};
 use crate::convert::Converter;
+use crate::{NUM_CHANNELS, SAMPLE_RATE};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Duration;
 
 /// The submitting half of a 44.1 kHz interleaved stereo stream. Shared by the
 /// two Rodio backends, which use different versions of the Source trait.
@@ -17,6 +19,7 @@ pub struct PcmQueue {
     retired: rtrb::Consumer<Vec<f32>>,
     generation: Arc<AtomicUsize>,
     sent: usize,
+    obsolete: usize,
     samples: usize,
     spare: Vec<f32>,
 }
@@ -32,6 +35,23 @@ struct Packets {
 }
 
 impl PcmQueue {
+    // When the queue is full, wake for a small batch rather than polling
+    // every 10 ms. Budget the sleep on top of the half-second cushion.
+    const BATCH_MS: usize = 32;
+    pub(super) const BUFFER_TARGET: usize = (SAMPLE_RATE as usize / 2
+        + (SAMPLE_RATE as usize * Self::BATCH_MS).div_ceil(1000))
+        * NUM_CHANNELS as usize;
+
+    /// A player-thread hint for a full output queue. Small packets can hit
+    /// a backend's packet limit well before this much audio is available.
+    pub fn write_delay(&mut self) -> Duration {
+        if self.pending_samples() > Self::BUFFER_TARGET {
+            Duration::from_millis(Self::BATCH_MS as u64)
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// The iterator never ends. Like Rodio's keep-alive queue it emits stereo
     /// silence on starvation. Capacity includes the packet currently playing.
     pub fn pair(capacity: usize) -> (Self, impl Iterator<Item = f32> + Send) {
@@ -44,6 +64,7 @@ impl PcmQueue {
                 retired: receive,
                 generation: generation.clone(),
                 sent: 0,
+                obsolete: 0,
                 samples: 0,
                 spare: Vec::new(),
             },
@@ -64,14 +85,26 @@ impl PcmQueue {
         self.sent - self.retired.slots()
     }
 
+    /// Number of packets still carrying audio for the current stream.
+    /// Returned packets are FIFO, with any obsolete generation at the front.
+    pub fn playable_packets(&self) -> usize {
+        self.sent - self.obsolete.max(self.retired.slots())
+    }
+
     fn reclaim(&mut self) {
         while let Ok(samples) = self.retired.pop() {
-            self.samples -= samples.len();
+            // The return ring is FIFO, including a partially played packet.
+            if self.obsolete > 0 {
+                self.obsolete -= 1;
+            } else {
+                self.samples -= samples.len();
+            }
             self.sent -= 1;
             self.spare = samples;
         }
     }
 
+    /// Only this generation contributes playable audio to the time budget.
     pub(super) fn pending_samples(&mut self) -> usize {
         self.reclaim();
         self.samples
@@ -100,6 +133,10 @@ impl PcmQueue {
     /// Skip obsolete packets, including the rest of the active one. They still
     /// count against capacity until the mixer returns them to the writer.
     pub fn discard(&mut self) {
+        // Old samples still occupy slots until the mixer returns them, but
+        // they must never delay filling the new stream after a seek.
+        self.obsolete = self.sent;
+        self.samples = 0;
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -153,6 +190,47 @@ impl Iterator for Packets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_audio_cannot_trigger_a_wait_before_the_new_stream_is_buffered() {
+        let (mut queue, mut reader) = PcmQueue::pair(4);
+        let mut converter = Converter::new(None);
+        queue
+            .append(&vec![0.1; PcmQueue::BUFFER_TARGET + 2], &mut converter)
+            .unwrap();
+        assert_eq!(reader.next(), Some(0.1));
+        queue.discard();
+        queue.append(&[0.2; 256], &mut converter).unwrap();
+        queue.discard();
+        queue.append(&[0.3; 4096], &mut converter).unwrap();
+        assert_eq!(queue.pending_packets(), 3);
+        assert_eq!(queue.playable_packets(), 1);
+        assert!(queue.write_delay().is_zero());
+        assert_eq!(queue.pending_samples(), 4096);
+        assert_eq!(reader.nth(351), Some(0.3));
+        assert_eq!(queue.playable_packets(), 1);
+        assert_eq!(queue.pending_packets(), 1);
+        assert_eq!(queue.pending_samples(), 4096);
+        assert_eq!(reader.nth(4095), Some(0.0));
+        assert_eq!(queue.playable_packets(), 0);
+        assert_eq!(queue.pending_samples(), 0);
+    }
+
+    #[test]
+    fn pacing_requires_the_full_cushion_and_stops_after_the_mixer_advances() {
+        let (mut queue, mut reader) = PcmQueue::pair(3);
+        let mut converter = Converter::new(None);
+        assert!(queue.write_delay().is_zero());
+        queue.append(&[0.0, 0.0], &mut converter).unwrap();
+        queue
+            .append(&vec![0.0; PcmQueue::BUFFER_TARGET - 2], &mut converter)
+            .unwrap();
+        assert!(queue.write_delay().is_zero());
+        queue.append(&[0.0, 0.0], &mut converter).unwrap();
+        assert_eq!(queue.write_delay(), Duration::from_millis(32));
+        reader.nth(2).unwrap();
+        assert!(queue.write_delay().is_zero());
+    }
 
     #[test]
     fn capacity_includes_the_active_packet_and_the_writer_reuses_slots() {

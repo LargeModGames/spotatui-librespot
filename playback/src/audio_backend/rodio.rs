@@ -102,10 +102,8 @@ impl<I: Iterator<Item = f32>> rodio::Source for Stereo<I> {
     }
 }
 
-// The normal limit is a half second plus the newest packet. Leave enough
-// slots even for short 16-frame packets (1,379 for half a second).
+// Even 16-frame packets fit the buffered duration and the newest packet.
 const PACKET_SLOTS: usize = 1536;
-const HALF_SECOND: usize = SAMPLE_RATE as usize * NUM_CHANNELS as usize / 2;
 
 fn packet_queue(mixer: &rodio::mixer::Mixer) -> PcmQueue {
     let (writer, samples) = PcmQueue::pair(PACKET_SLOTS);
@@ -301,6 +299,10 @@ impl Sink for RodioSink {
         Ok(())
     }
 
+    fn write_delay(&mut self) -> Duration {
+        self.output.write_delay()
+    }
+
     fn discard_pending(&mut self) {
         self.output.discard();
     }
@@ -312,7 +314,7 @@ impl Sink for RodioSink {
         self.output.append(samples, converter)?;
         // Do not wait on the newest packet itself, even if it is longer
         // than the whole budget. It could finish before the next write.
-        self.wait_for_queue(HALF_SECOND + samples.len())
+        self.wait_for_queue(PcmQueue::BUFFER_TARGET + samples.len())
     }
 }
 
@@ -451,9 +453,13 @@ mod tests {
     fn short_packets_fill_the_sink_by_samples_not_by_count() {
         let (mut queue, _reader) = PcmQueue::pair(PACKET_SLOTS);
         let mut converter = Converter::new(None);
-        for i in 1..=174 {
+        let first_full = PcmQueue::BUFFER_TARGET / 256 + 2;
+        for i in 1..=first_full {
             queue.append(&[0.0; 256], &mut converter).unwrap();
-            assert_eq!(queue.pending_samples() > HALF_SECOND + 256, i == 174);
+            assert_eq!(
+                queue.pending_samples() > PcmQueue::BUFFER_TARGET + 256,
+                i == first_full
+            );
         }
     }
 
@@ -463,8 +469,8 @@ mod tests {
         let mut converter = Converter::new(None);
         let packet = vec![0.0; 65536];
         queue.append(&packet, &mut converter).unwrap();
-        assert!(queue.pending_samples() <= HALF_SECOND + packet.len());
+        assert!(queue.pending_samples() <= PcmQueue::BUFFER_TARGET + packet.len());
         queue.append(&packet, &mut converter).unwrap();
-        assert!(queue.pending_samples() > HALF_SECOND + packet.len());
+        assert!(queue.pending_samples() > PcmQueue::BUFFER_TARGET + packet.len());
     }
 }

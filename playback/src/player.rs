@@ -583,6 +583,9 @@ impl Player {
         if let Some(commands) = self.commands.as_ref() {
             if let Err(e) = commands.send(cmd) {
                 error!("Player Commands Error: {e}");
+            } else if let Some(thread) = &self.thread_handle {
+                // A command need not wait for the output buffer to drain.
+                thread.thread().unpark();
             }
         }
     }
@@ -731,6 +734,7 @@ impl Drop for Player {
         debug!("Shutting down player thread ...");
         self.commands = None;
         if let Some(handle) = self.thread_handle.take() {
+            handle.thread().unpark();
             if let Err(e) = handle.join() {
                 error!("Player thread Error: {e:?}");
             }
@@ -1960,6 +1964,14 @@ impl PlayerInternal {
                     if let Err(e) = self.sink.write(packet, &mut self.converter) {
                         error!("{e}");
                         self.handle_pause();
+                    } else {
+                        // This thread is dedicated to the player. A send between
+                        // the empty check and park leaves an unpark token. Early
+                        // wakeups are fine: the sink still enforces its hard limit.
+                        let delay = self.sink.write_delay();
+                        if !delay.is_zero() && self.commands.is_empty() {
+                            thread::park_timeout(delay);
+                        }
                     }
                 }
             }
@@ -2839,6 +2851,30 @@ where
 #[cfg(test)]
 mod load_tests {
     use super::*;
+
+    #[test]
+    fn transport_commands_wake_the_player_even_when_they_arrive_before_parking() {
+        let (tx, mut commands) = mpsc::unbounded_channel();
+        let (done, woke) = std::sync::mpsc::channel();
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queued = sent.clone();
+        let handle = thread::spawn(move || {
+            // Simulate a command arriving between is_empty and park_timeout.
+            while !queued.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            thread::park_timeout(Duration::from_secs(5));
+            let _ = done.send(matches!(commands.try_recv(), Ok(PlayerCommand::Pause)));
+        });
+        let player = Player {
+            commands: Some(tx),
+            thread_handle: Some(handle),
+            play_request_ids: Mutex::new(SeqGenerator::new(0)),
+        };
+        player.pause();
+        sent.store(true, Ordering::Release);
+        assert!(woke.recv_timeout(Duration::from_secs(3)).unwrap());
+    }
 
     #[test]
     fn only_a_fresh_vorbis_start_skips_the_initial_seek() {

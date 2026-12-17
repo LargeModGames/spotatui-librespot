@@ -33,6 +33,11 @@ pub trait Sink {
     /// Abandon queued audio after a seek or manual track change. Natural
     /// transitions and pauses keep their tail. Unbuffered sinks need no action.
     fn discard_pending(&mut self) {}
+    /// Optional time to wait before decoding another packet. Player commands
+    /// interrupt this advisory wait. Writes must still enforce backpressure.
+    fn write_delay(&mut self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()>;
 }
 
